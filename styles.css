@@ -2386,6 +2386,117 @@ tbody tr.leaderboard-self td {
   margin-top: 0.82rem;
 }
 
+.jd-match-workspace {
+  border-color: rgba(94, 160, 224, 0.5);
+  background: linear-gradient(135deg, rgba(16, 43, 73, 0.98), rgba(10, 26, 45, 0.98));
+}
+
+.jd-match-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  margin-bottom: 0.8rem;
+}
+
+.jd-match-conversation {
+  display: grid;
+  gap: 0.7rem;
+}
+
+.jd-match-composer {
+  display: grid;
+  gap: 0.4rem;
+  color: #c3d4ea;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.jd-match-composer textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid rgba(86, 137, 191, 0.58);
+  border-radius: 12px;
+  background: rgba(6, 22, 40, 0.78);
+  color: #edf5ff;
+  padding: 0.8rem;
+  line-height: 1.5;
+  font: inherit;
+  font-weight: 400;
+}
+
+.jd-match-composer textarea:focus {
+  border-color: #61b4ff;
+  box-shadow: 0 0 0 3px rgba(76, 165, 255, 0.15);
+  outline: none;
+}
+
+.jd-match-composer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+  color: #9eb5d2;
+  font-size: 0.76rem;
+}
+
+.jd-match-composer-actions .tool-btn { white-space: nowrap; }
+
+.jd-match-refinements {
+  display: grid;
+  justify-items: end;
+  gap: 0.4rem;
+}
+
+.jd-match-refinements p {
+  max-width: 90%;
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid rgba(86, 137, 191, 0.48);
+  border-radius: 12px 12px 2px 12px;
+  background: rgba(37, 89, 142, 0.35);
+  overflow-wrap: anywhere;
+}
+
+.jd-match-refinements strong { display: block; color: #9eb5d2; font-size: 0.68rem; }
+
+.jd-match-result-status {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid rgba(82, 190, 160, 0.4);
+  border-radius: 10px;
+  background: rgba(30, 129, 113, 0.1);
+  color: #d6e9f5;
+  font-size: 0.8rem;
+}
+
+.jd-match-result-status.is-fallback {
+  border-color: rgba(237, 185, 70, 0.55);
+  background: rgba(237, 185, 70, 0.1);
+}
+
+.jd-match-results { display: grid; gap: 0.7rem; }
+.jd-match-results h3 { margin: 0 0 0.2rem; }
+.jd-match-followup { margin-top: 0.25rem; }
+.jd-match-chat-history { display: grid; gap: 0.55rem; }
+.jd-match-chat-turn {
+  max-width: 95%;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid rgba(86, 137, 191, 0.48);
+  border-radius: 12px;
+  background: rgba(8, 28, 48, 0.78);
+}
+.jd-match-chat-turn.is-user { justify-self: end; background: rgba(37, 89, 142, 0.35); }
+.jd-match-chat-turn strong { color: #9eb5d2; font-size: 0.7rem; }
+.jd-match-chat-turn p { margin: 0.3rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (max-width: 700px) {
+  .jd-match-header, .jd-match-composer-actions { align-items: stretch; flex-direction: column; }
+  .jd-match-composer-actions .tool-btn { width: 100%; }
+  .jd-match-results .job-shortlist-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
 .job-shortlist-card {
   display: grid;
   gap: 0.72rem;

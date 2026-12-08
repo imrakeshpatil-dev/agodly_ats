@@ -4,7 +4,7 @@ import { AppError } from "../middleware/error.middleware";
 import type { AuthenticatedRequest } from "../middleware/auth.middleware";
 import { applyLearningFeedback, handleUserPrompt } from "../services/aiAgentService";
 import { authorizationService } from "../services/authorization.service";
-import { matchCandidatesToJob } from "../services/aiTools";
+import { answerCandidateMatchQuestion, matchCandidatesToJob } from "../services/aiTools";
 
 export const chatWithAi = async (req: Request, res: Response): Promise<void> => {
   const prompt = String(req.body?.prompt || "").trim();
@@ -75,6 +75,16 @@ export const scoreAiMatch = async (req: Request, res: Response): Promise<void> =
 
   const authUser = requireAuthUser(req);
   const authContext = await authorizationService.createContext(authUser);
+  if (req.body?.question !== undefined) {
+    const answer = await answerCandidateMatchQuestion({
+      jobDescription,
+      question: String(req.body.question || ""),
+      candidateIds: Array.isArray(req.body.candidateIds) ? req.body.candidateIds : [],
+      history: Array.isArray(req.body.history) ? req.body.history : []
+    }, authContext);
+    res.status(200).json({ success: true, answer });
+    return;
+  }
   const output = await matchCandidatesToJob({
     jobDescription,
     keywords: keywords || undefined,

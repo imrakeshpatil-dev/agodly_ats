@@ -446,7 +446,8 @@ const ui = {
     isSaving: false,
     aiShortlistJobId: "",
     aiShortlistLoading: false,
-    aiShortlist: null
+    aiShortlist: null,
+    jdMatch: { jobDescription: "", followUp: "", question: "", refinements: [], conversation: [], results: null, explanation: "", error: "", loading: false }
   },
   revenue: {
     period: "current-month",
@@ -1311,6 +1312,28 @@ function onSectionClick(event) {
     return;
   }
 
+  if (action === "run-jd-candidate-match") {
+    void runJdCandidateMatch(false);
+    return;
+  }
+
+  if (action === "refine-jd-candidate-match") {
+    void runJdCandidateMatch(true);
+    return;
+  }
+
+  if (action === "question-jd-candidates") {
+    void askJdCandidateQuestion();
+    return;
+  }
+
+  if (action === "clear-jd-candidate-match") {
+    if (ui.jobs.jdMatch.loading) return;
+    ui.jobs.jdMatch = { jobDescription: "", followUp: "", question: "", refinements: [], conversation: [], results: null, explanation: "", error: "", loading: false };
+    renderSection();
+    return;
+  }
+
   if (action === "open-job-shortlist-candidate") {
     const candidate = findCandidateByIdAnywhere(actionNode.dataset.candidateId);
     if (!candidate) return;
@@ -1707,6 +1730,12 @@ function onSectionChange(event) {
 }
 
 function onSectionInput(event) {
+  if (event.target.matches("[data-jd-match-input]")) {
+    const field = event.target.dataset.jdMatchInput;
+    if (["jobDescription", "followUp", "question"].includes(field)) ui.jobs.jdMatch[field] = event.target.value;
+    return;
+  }
+
   if (event.target.matches("[data-finance-workdays]")) {
     setFinanceWorkdayDraftValue(event.target.dataset.candidateId, event.target.dataset.monthKey, event.target.value);
     return;
@@ -4408,6 +4437,7 @@ function renderJobsListSection() {
   }
 
   return `
+    ${renderJdCandidateMatchWorkspace()}
     ${renderHiringDemandInsights()}
 
     <section class="panel jobs-workspace-panel">
@@ -4579,6 +4609,108 @@ function renderHiringDemandInsights() {
   `;
 }
 
+function renderJdCandidateMatchWorkspace() {
+  const match = ui.jobs.jdMatch;
+  const results = Array.isArray(match.results) ? match.results : [];
+  const questionCandidates = results.filter((result) => String(result.id || result.candidateId || "")).slice(0, 10);
+  const isFallback = /term\/skill\/experience|fallback/i.test(match.explanation);
+  const jdChanged = match.results && String(match.lastSearchedJd || "") !== String(match.jobDescription || "").trim();
+  return `
+    <section class="panel jd-match-workspace" aria-label="Find candidates from a job description">
+      <div class="jd-match-header">
+        <div><p class="workspace-kicker">Candidate search</p><h2 class="panel-title">Find best candidates from a JD</h2><p class="panel-subtitle">Paste a requirement and search the candidate database you can access. Refine the search with follow-up instructions and review the CV evidence before deciding.</p></div>
+        <button class="tool-btn" type="button" data-action="clear-jd-candidate-match" ${match.loading ? "disabled" : ""}>New search</button>
+      </div>
+      <div class="jd-match-conversation" aria-live="polite">
+        <label class="jd-match-composer"><span>Job description</span><textarea data-jd-match-input="jobDescription" rows="6" placeholder="Paste the job description, responsibilities and must-have skills here…" ${match.loading ? "disabled" : ""}>${escapeHtml(match.jobDescription)}</textarea></label>
+        <div class="jd-match-composer-actions"><span>Location and availability are shown for review; they do not affect the score.</span><button class="tool-btn primary" type="button" data-action="run-jd-candidate-match" ${match.loading ? "disabled" : ""}>${match.loading ? "Searching…" : "Find candidates"}</button></div>
+        ${match.refinements.length ? `<div class="jd-match-refinements">${match.refinements.map((item) => `<p><strong>Search refinement</strong> ${escapeHtml(item)}</p>`).join("")}</div>` : ""}
+        ${match.error ? `<p class="form-error" role="alert">${escapeHtml(match.error)}</p>` : ""}
+        ${match.explanation ? `<div class="jd-match-result-status ${isFallback ? "is-fallback" : ""}"><strong>${isFallback ? "Basic matching used" : "Search results"}</strong><span>${escapeHtml(match.explanation)}</span>${isFallback ? "<span>AI matching was unavailable; review these results carefully and try again.</span>" : ""}</div>` : ""}
+        ${jdChanged ? `<p class="form-error">The JD has changed. Select Find candidates to search the updated requirement.</p>` : ""}
+        ${match.results !== null ? `<div class="jd-match-results"><div><h3>Relevant candidates</h3><p class="panel-subtitle">Scores are a guide, not a hiring decision. Review the candidate and source evidence.</p></div><div class="job-shortlist-grid">${results.length ? results.map((result) => renderJobShortlistCandidate(result, null)).join("") : `<p class="empty">No candidates found for this requirement. Try refining the JD.</p>`}</div></div>` : ""}
+        ${match.conversation.length ? `<div class="jd-match-chat-history">${match.conversation.map((turn) => `<div class="jd-match-chat-turn ${turn.role === "user" ? "is-user" : "is-assistant"}"><strong>${turn.role === "user" ? "You" : "Candidate assistant"}</strong><p>${escapeHtml(turn.content)}</p></div>`).join("")}</div>` : ""}
+        ${questionCandidates.length ? `<label class="jd-match-composer jd-match-followup"><span>Ask about these candidates</span><textarea data-jd-match-input="question" rows="2" maxlength="1000" placeholder="For example: which candidate has the strongest CPQ implementation experience, and why?" ${match.loading ? "disabled" : ""}>${escapeHtml(match.question)}</textarea></label><div class="jd-match-composer-actions"><span>Answers use CV evidence for the first ${questionCandidates.length} result${questionCandidates.length === 1 ? "" : "s"}: ${escapeHtml(questionCandidates.map((result) => result.name || "Candidate").join(", "))}.</span><button class="tool-btn primary" type="button" data-action="question-jd-candidates" ${match.loading || jdChanged ? "disabled" : ""}>${match.loading === "question" ? "Answering…" : "Ask question"}</button></div>` : ""}
+        ${match.results !== null ? `<label class="jd-match-composer jd-match-followup"><span>Refine this search</span><textarea data-jd-match-input="followUp" rows="2" placeholder="For example: focus on hands-on Salesforce CPQ implementation experience" ${match.loading ? "disabled" : ""}>${escapeHtml(match.followUp)}</textarea></label><div class="jd-match-composer-actions"><span>Each follow-up updates the search criteria and reruns matching.</span><button class="tool-btn primary" type="button" data-action="refine-jd-candidate-match" ${match.loading || jdChanged ? "disabled" : ""}>Refine results</button></div>` : ""}
+      </div>
+    </section>
+  `;
+}
+
+async function runJdCandidateMatch(refine) {
+  const match = ui.jobs.jdMatch;
+  if (match.loading) return;
+  const jobDescription = String(match.jobDescription || "").trim();
+  const followUp = String(match.followUp || "").trim();
+  if (!jobDescription) {
+    match.error = "Paste a job description before searching.";
+    renderSection();
+    return;
+  }
+  if (refine && (!followUp || jobDescription !== match.lastSearchedJd)) {
+    match.error = followUp ? "Search the updated job description before refining it." : "Enter a search refinement first.";
+    renderSection();
+    return;
+  }
+  const refinements = refine ? [...match.refinements, followUp] : [];
+  match.loading = "search";
+  match.error = "";
+  renderSection();
+  try {
+    const response = await fetch(buildApiUrl(API_ROUTES.aiMatchScore), {
+      method: "POST",
+      headers: getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ jobDescription: [jobDescription, ...refinements.map((item) => `Recruiter search refinement: ${item}`)].join("\n\n"), topK: 15 })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload?.success) throw new Error(payload?.error?.message || "Could not search candidates.");
+    match.results = Array.isArray(payload.results) ? payload.results : [];
+    match.explanation = String(payload.explanation || "Candidates ranked against the requirement.");
+    match.refinements = refinements;
+    match.lastSearchedJd = jobDescription;
+    match.conversation = [];
+    if (refine) match.followUp = "";
+  } catch (error) {
+    match.error = error instanceof Error ? error.message : "Could not search candidates.";
+  } finally {
+    match.loading = false;
+    if (ui.activeSection === "jobs" && ui.jobs.mode !== "create") renderSection();
+  }
+}
+
+async function askJdCandidateQuestion() {
+  const match = ui.jobs.jdMatch;
+  if (match.loading) return;
+  const question = String(match.question || "").trim();
+  const jobDescription = String(match.jobDescription || "").trim();
+  const candidateIds = (Array.isArray(match.results) ? match.results : []).map((result) => String(result.id || result.candidateId || "")).filter(Boolean).slice(0, 10);
+  if (!question || jobDescription !== match.lastSearchedJd || !candidateIds.length) {
+    match.error = !question ? "Enter a question about the search results." : "Search the current job description before asking about its candidates.";
+    renderSection();
+    return;
+  }
+  const history = match.conversation.slice(-6).map((turn) => ({ role: turn.role, content: turn.content }));
+  match.loading = "question";
+  match.error = "";
+  renderSection();
+  try {
+    const response = await fetch(buildApiUrl(API_ROUTES.aiMatchScore), {
+      method: "POST",
+      headers: getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ jobDescription: [jobDescription, ...match.refinements.map((item) => `Recruiter search refinement: ${item}`)].join("\n\n"), question, candidateIds, history })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload?.success || !String(payload.answer || "").trim()) throw new Error(payload?.error?.message || "Could not answer from the candidate evidence. Please try again.");
+    match.conversation.push({ role: "user", content: question }, { role: "assistant", content: String(payload.answer).trim() });
+    match.question = "";
+  } catch (error) {
+    match.error = error instanceof Error ? error.message : "Could not answer from the candidate evidence. Please try again.";
+  } finally {
+    match.loading = false;
+    if (ui.activeSection === "jobs" && ui.jobs.mode !== "create") renderSection();
+  }
+}
+
 function renderJobAiShortlistPanel() {
   const shortlist = ui.jobs.aiShortlist;
   const job = findById(state.jobs, ui.jobs.aiShortlistJobId);
@@ -4619,9 +4751,9 @@ function renderJobShortlistCandidate(result, job) {
   const evidenceSource = String(result.evidenceSource || "Profile only");
   const cvEvidenceQuotes = uniqueStringsLocal(result.cvEvidenceQuotes || []).slice(0, 5);
   const breakdown = getShortlistScoreBreakdown(result.scoreBreakdown);
-  const history = getJobShortlistDecisionHistory(candidate, job.id);
+  const history = job?.id ? getJobShortlistDecisionHistory(candidate, job.id) : [];
   const lastDecision = history[0];
-  const canDecide = Boolean(candidateId && savedCandidate && canCurrentUserWriteRecords());
+  const canDecide = Boolean(job?.id && candidateId && savedCandidate && canCurrentUserWriteRecords());
 
   return `
     <article class="confidence-card job-shortlist-card">
@@ -4644,16 +4776,14 @@ function renderJobShortlistCandidate(result, job) {
       </div>
 
       ${result.confidenceExplanation ? `<p class="confidence-note">${escapeHtml(result.confidenceExplanation)}</p>` : ""}
-      <div class="job-shortlist-decision">
+      ${job?.id ? `<div class="job-shortlist-decision">
         <strong>Recruiter decision</strong>
         ${lastDecision ? `<span>${escapeHtml(lastDecision.decision)} · ${escapeHtml(lastDecision.actor || "Recruiter")} · ${escapeHtml(formatShortDate(lastDecision.createdAt || ""))}${lastDecision.note ? ` · ${escapeHtml(lastDecision.note)}` : ""}</span>` : "<span>No decision recorded yet.</span>"}
         ${history.length > 1 ? `<small>${history.length - 1} earlier decision${history.length === 2 ? "" : "s"} recorded</small>` : ""}
-      </div>
+      </div>` : ""}
       <div class="table-actions job-shortlist-actions">
         ${candidateId ? `<button class="tool-btn" type="button" data-action="open-job-shortlist-candidate" data-candidate-id="${escapeHtml(candidateId)}">Review candidate</button>` : ""}
-        <button class="tool-btn primary" type="button" data-action="record-job-shortlist-decision" data-candidate-id="${escapeHtml(candidateId)}" data-job-id="${escapeHtml(job.id)}" data-decision="Shortlisted" ${canDecide ? "" : "disabled"}>Shortlist</button>
-        <button class="tool-btn" type="button" data-action="record-job-shortlist-decision" data-candidate-id="${escapeHtml(candidateId)}" data-job-id="${escapeHtml(job.id)}" data-decision="Hold" ${canDecide ? "" : "disabled"}>Hold</button>
-        <button class="tool-btn danger" type="button" data-action="record-job-shortlist-decision" data-candidate-id="${escapeHtml(candidateId)}" data-job-id="${escapeHtml(job.id)}" data-decision="Not a fit" ${canDecide ? "" : "disabled"}>Not a fit</button>
+        ${job?.id ? `<button class="tool-btn primary" type="button" data-action="record-job-shortlist-decision" data-candidate-id="${escapeHtml(candidateId)}" data-job-id="${escapeHtml(job.id)}" data-decision="Shortlisted" ${canDecide ? "" : "disabled"}>Shortlist</button><button class="tool-btn" type="button" data-action="record-job-shortlist-decision" data-candidate-id="${escapeHtml(candidateId)}" data-job-id="${escapeHtml(job.id)}" data-decision="Hold" ${canDecide ? "" : "disabled"}>Hold</button><button class="tool-btn danger" type="button" data-action="record-job-shortlist-decision" data-candidate-id="${escapeHtml(candidateId)}" data-job-id="${escapeHtml(job.id)}" data-decision="Not a fit" ${canDecide ? "" : "disabled"}>Not a fit</button>` : ""}
       </div>
     </article>
   `;
