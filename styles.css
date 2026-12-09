@@ -5606,3 +5606,123 @@ html[data-density="compact"] .pipeline-col {
     width: auto;
   }
 }
+
+/* Analytics depth: decorative layers stay behind the working controls. */
+.analytics-portal {
+  position: relative;
+  isolation: isolate;
+}
+
+.analytics-portal::before,
+.analytics-portal::after {
+  content: "";
+  position: fixed;
+  inset: -12vh -8vw;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.analytics-portal::before {
+  background:
+    radial-gradient(ellipse at 82% 26%, rgba(49, 134, 194, 0.17), transparent 35%),
+    radial-gradient(ellipse at 24% 76%, rgba(38, 141, 135, 0.11), transparent 40%);
+}
+
+.analytics-portal::after {
+  inset: -24vh -12vw;
+  opacity: 0.18;
+  background-image:
+    linear-gradient(rgba(105, 179, 221, 0.12) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(105, 179, 221, 0.12) 1px, transparent 1px);
+  background-size: 84px 84px;
+  mask-image: radial-gradient(ellipse at 72% 45%, #000 5%, transparent 72%);
+}
+
+.analytics-portal > .panel {
+  border-color: rgba(83, 134, 178, 0.4);
+  background: linear-gradient(145deg, rgba(16, 35, 58, 0.97), rgba(10, 25, 43, 0.97));
+  box-shadow: 0 12px 32px rgba(1, 9, 20, 0.27), inset 0 1px rgba(199, 230, 255, 0.04);
+}
+
+.analytics-portal .metric-card {
+  position: relative;
+  overflow: hidden;
+  border-color: rgba(89, 153, 195, 0.4);
+  background: linear-gradient(145deg, #142e4c, #10233b 70%);
+  box-shadow: 0 8px 22px rgba(1, 11, 23, 0.22), inset 0 1px rgba(207, 235, 255, 0.08);
+  transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+}
+
+.analytics-portal .metric-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0.8rem;
+  right: 0.8rem;
+  height: 2px;
+  background: linear-gradient(90deg, #62b4ff, #46d6b0 68%, transparent);
+  opacity: 0.8;
+  pointer-events: none;
+}
+
+.analytics-portal .metric-label {
+  color: #b6c7da;
+}
+
+.analytics-portal .metric-value {
+  color: #f5f9ff;
+  text-shadow: 0 2px 18px rgba(93, 183, 244, 0.2);
+  overflow-wrap: anywhere;
+}
+
+.analytics-portal .chart-card {
+  border-color: rgba(83, 134, 178, 0.36);
+  background: linear-gradient(155deg, rgba(13, 32, 53, 0.98), rgba(8, 23, 40, 0.98));
+}
+
+.analytics-portal .chart-track span {
+  box-shadow: 0 0 12px rgba(57, 194, 179, 0.19);
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .analytics-portal .metric-card:hover {
+    transform: translateY(-3px);
+    border-color: rgba(113, 207, 238, 0.8);
+    box-shadow: 0 15px 28px rgba(1, 11, 23, 0.3), 0 0 18px rgba(59, 169, 201, 0.13);
+  }
+}
+
+/* Scroll timelines are progressive enhancement; unsupported browsers show the static layers. */
+@supports (animation-timeline: scroll(root block)) {
+  @media (prefers-reduced-motion: no-preference) {
+    .analytics-portal::before {
+      animation: analytics-depth-back linear both;
+      animation-timeline: scroll(root block);
+    }
+
+    .analytics-portal::after {
+      animation: analytics-depth-front linear both;
+      animation-timeline: scroll(root block);
+    }
+  }
+}
+
+@keyframes analytics-depth-back {
+  from { transform: translateY(-3vh); }
+  to { transform: translateY(3vh); }
+}
+
+@keyframes analytics-depth-front {
+  from { transform: translateY(-7vh); }
+  to { transform: translateY(7vh); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .analytics-portal::before,
+  .analytics-portal::after,
+  .analytics-portal .metric-card {
+    animation: none;
+    transition: none;
+    transform: none;
+  }
+}

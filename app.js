@@ -2381,6 +2381,8 @@ function renderToolbar() {
 }
 
 function renderSection() {
+  const analyticsSections = new Set(["revenue", "recruiter-performance", "leaderboard", "team-dashboard"]);
+  el.sectionContainer?.classList.toggle("analytics-portal", isAuthenticated() && analyticsSections.has(ui.activeSection));
   if (!isAuthenticated()) {
     el.sectionContainer.innerHTML = renderAuthGuardSection();
     return;
