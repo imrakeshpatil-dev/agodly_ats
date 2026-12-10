@@ -54,7 +54,7 @@ test("contractual onboarding retains project dates and rolls actual finance up b
   assert.match(browser, /A contractual placement needs its project start date/);
   assert.match(browser, /Project end date cannot be earlier than the start date/);
   assert.match(browser, /getContractualRevenueByTa/);
-  assert.match(browser, /Contractual project totals/);
+  assert.match(browser, /TA Revenue Contribution/);
   assert.match(browser, /getPlacementRecognitionDate/);
   assert.match(browser, /data-finance-field="clientId"/);
   assert.match(browser, /Assign a valid client before saving deployed candidate finance/);
@@ -71,9 +71,9 @@ test("finance edits are explicit and survive a background state refresh until sa
   assert.doesNotMatch(browser, /value="\$\{escapeHtml\(row\.projectStartDate \|\| row\.date\)\}"/);
   assert.doesNotMatch(browser, /placement\?\.projectStartDate \|\| placement\?\.startDate \|\| placement\?\.date/);
   assert.match(browser, /const financeEditDrafts = new Map\(\)/);
-  assert.match(browser, /setFinanceEditDraftValue\(event\.target\.dataset\.candidateId, event\.target\.dataset\.financeField, event\.target\.value\)/);
+  assert.match(browser, /setFinanceEditDraftValue\(event\.target\.closest\("\[data-finance-placement-id\]"\)\?\.dataset\.financePlacementId/);
   assert.match(browser, /hasFinanceEditDrafts\(\)/);
-  assert.match(browser, /clearFinanceEditDraft\(candidate\.id\)/);
+  assert.match(browser, /clearFinanceEditDraft\(draftKey\)/);
 });
 
 test("onboarded finance uses readable grouped editor cards instead of a compressed table", async () => {
@@ -101,7 +101,8 @@ test("deleted candidates cannot contribute to revenue, and permanent erasure rem
     readFile(path.join(root, "lib/server/services/candidate-decision-audit.service.ts"), "utf8")
   ]);
 
-  assert.match(browser, /state\.placements\.filter\(isPlacementLinkedToActiveCandidate\)\.flatMap/);
+  assert.match(browser, /const placements = state\.placements\.filter\(isPlacementLinkedToActiveCandidate\)/);
+  assert.match(browser, /getFinancePlacementScopeRows\(now\)\.flatMap/);
   assert.match(browser, /function isPlacementLinkedToActiveCandidate\(placement\)/);
   assert.match(browser, /data-action="permanently-delete-candidate"/);
   assert.match(browser, /Type the exact candidate name to permanently erase this record/);
@@ -138,7 +139,7 @@ test("CEO and Managing Director can edit every onboarded finance row", async () 
   const browser = await readFile(path.join(root, "app.js"), "utf8");
 
   assert.match(browser, /const editable = canCurrentUserAccessExecutiveFinance\(\);/);
-  assert.match(browser, /\$\{renderOnboardedRevenueTracker\(\)\}/);
+  assert.match(browser, /\$\{renderOnboardedRevenueTracker\(finance\)\}/);
   assert.doesNotMatch(browser, /You can update only your own onboarded revenue/);
   assert.doesNotMatch(browser, /You can update only your own contractual workdays/);
   assert.match(browser, /Only the CEO and Managing Director can update revenue or margin/);
@@ -206,7 +207,6 @@ test("contractual finance only accrues after billing is activated and retains cl
   assert.match(browser, /savedStatus === "Not Started"/);
   assert.match(browser, /billingEnabled, isOnboarded: candidate\?\.stage === "Onboarded"/);
   assert.match(browser, /if \(!shared\.isOnboarded \|\| \(engagementType === "Contractual" && !shared\.billingEnabled\)\) return \[\]/);
-  assert.match(browser, /Only Active Onboarded C2C placements are included in calculated totals/);
   assert.match(browser, /Scheduled Onboarding/);
   assert.match(browser, /if \(endDate && endDate < asOf\) return "Contract Closed"/);
 });
@@ -235,7 +235,7 @@ test("executive finance forecasts next periods and year-end from active C2C run 
   assert.match(browser, /Expected Revenue/);
   assert.match(browser, /Contracts with an end date stop on that date/);
   assert.match(browser, /open-ended contract/);
-  assert.match(browser, /\$\{renderFinancialYearForecast\(finance\)\}/);
+  assert.match(browser, /\$\{renderFinancialYearForecast\(forecastFinance\)\}/);
 });
 
 test("executive finance leads with projected month, quarter, and FY close totals", async () => {

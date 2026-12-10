@@ -5684,6 +5684,49 @@ html[data-density="compact"] .pipeline-col {
   box-shadow: 0 0 12px rgba(57, 194, 179, 0.19);
 }
 
+.analytics-view-tabs,
+.analytics-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.analytics-view-tabs {
+  position: relative;
+  padding: 0.2rem 0;
+}
+
+.analytics-view-tabs .is-active {
+  color: #eefaff;
+  border-color: #67b9e8;
+  background: #17456a;
+}
+
+.analytics-filter-chips {
+  margin: 0.8rem 0 0.45rem;
+}
+
+.analytics-filter-chips span {
+  padding: 0.3rem 0.55rem;
+  border: 1px solid rgba(111, 166, 201, 0.42);
+  border-radius: 999px;
+  color: #d8e8fa;
+  background: rgba(17, 48, 76, 0.72);
+  font-size: 0.75rem;
+}
+
+.analytics-portal details summary {
+  cursor: pointer;
+  color: #b8dbff;
+  font-weight: 700;
+}
+
+.analytics-portal details ul {
+  padding-left: 1.2rem;
+  min-width: 200px;
+  color: #c1cfdf;
+}
+
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .analytics-portal .metric-card:hover {
     transform: translateY(-3px);

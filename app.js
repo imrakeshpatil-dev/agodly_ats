@@ -453,9 +453,15 @@ const ui = {
     period: "current-month",
     clientId: "all",
     recruiter: "all",
+    team: "all",
     candidateId: "all",
-    contractStatus: "all"
+    placementType: "all",
+    contractStatus: "all",
+    statusBasis: "today",
+    issue: "all",
+    view: "overview"
   },
+  performance: { period: "current-month", team: "all", recruiter: "all", clientId: "all", jobId: "all", stage: "all" },
   bulkUpload: {
     isProcessing: false,
     isPreviewing: false,
@@ -819,7 +825,24 @@ function onSectionClick(event) {
   }
 
   if (action === "clear-finance-filters") {
-    ui.revenue = { period: "current-month", clientId: "all", recruiter: "all", candidateId: "all", contractStatus: "all" };
+    ui.revenue = { period: "current-month", clientId: "all", recruiter: "all", team: "all", candidateId: "all", placementType: "all", contractStatus: "all", statusBasis: "today", issue: "all", view: ui.revenue.view };
+    ui.search = "";
+    if (el.searchInput) el.searchInput.value = "";
+    renderSection();
+    return;
+  }
+
+  if (action === "finance-view") {
+    const view = actionNode.dataset.view;
+    if (["overview", "forecast", "ledger", "quality"].includes(view)) ui.revenue.view = view;
+    renderSection();
+    return;
+  }
+
+  if (action === "clear-performance-filters") {
+    ui.performance = { period: "current-month", team: "all", recruiter: "all", clientId: "all", jobId: "all", stage: "all" };
+    ui.search = "";
+    if (el.searchInput) el.searchInput.value = "";
     renderSection();
     return;
   }
@@ -865,12 +888,12 @@ function onSectionClick(event) {
   }
 
   if (action === "save-placement-finance") {
-    savePlacementFinanceRow(actionNode.dataset.candidateId || "");
+    savePlacementFinanceRow(actionNode.dataset.candidateId || "", actionNode.dataset.placementId || "");
     return;
   }
 
   if (action === "save-contract-workdays") {
-    saveContractWorkdays(actionNode.dataset.candidateId || "", actionNode.dataset.monthKey || "");
+    saveContractWorkdays(actionNode.dataset.candidateId || "", actionNode.dataset.monthKey || "", actionNode.dataset.placementId || "");
     return;
   }
 
@@ -1440,12 +1463,12 @@ function onSectionClick(event) {
 
 function onSectionChange(event) {
   if (event.target.matches("[data-finance-workdays]")) {
-    setFinanceWorkdayDraftValue(event.target.dataset.candidateId, event.target.dataset.monthKey, event.target.value);
+    setFinanceWorkdayDraftValue(event.target.dataset.placementId || event.target.dataset.candidateId, event.target.dataset.monthKey, event.target.value);
     return;
   }
 
   if (event.target.matches("[data-finance-field]")) {
-    setFinanceEditDraftValue(event.target.dataset.candidateId, event.target.dataset.financeField, event.target.value);
+    setFinanceEditDraftValue(event.target.closest("[data-finance-placement-id]")?.dataset.financePlacementId || event.target.dataset.candidateId, event.target.dataset.financeField, event.target.value);
     return;
   }
 
@@ -1648,6 +1671,20 @@ function onSectionChange(event) {
     return;
   }
 
+  if (event.target.matches("[data-finance-filter]")) {
+    const field = event.target.dataset.financeFilter;
+    if (["team", "placementType", "statusBasis", "issue"].includes(field)) ui.revenue[field] = event.target.value;
+    renderSection();
+    return;
+  }
+
+  if (event.target.matches("[data-performance-filter]")) {
+    const field = event.target.dataset.performanceFilter;
+    if (["period", "team", "recruiter", "clientId", "jobId", "stage"].includes(field)) ui.performance[field] = event.target.value;
+    renderSection();
+    return;
+  }
+
   if (event.target.matches("[data-action='jobs-client-filter']")) {
     ui.jobs.clientFilter = event.target.value;
     renderSection();
@@ -1737,12 +1774,12 @@ function onSectionInput(event) {
   }
 
   if (event.target.matches("[data-finance-workdays]")) {
-    setFinanceWorkdayDraftValue(event.target.dataset.candidateId, event.target.dataset.monthKey, event.target.value);
+    setFinanceWorkdayDraftValue(event.target.dataset.placementId || event.target.dataset.candidateId, event.target.dataset.monthKey, event.target.value);
     return;
   }
 
   if (event.target.matches("[data-finance-field]")) {
-    setFinanceEditDraftValue(event.target.dataset.candidateId, event.target.dataset.financeField, event.target.value);
+    setFinanceEditDraftValue(event.target.closest("[data-finance-placement-id]")?.dataset.financePlacementId || event.target.dataset.candidateId, event.target.dataset.financeField, event.target.value);
     return;
   }
 
@@ -2360,6 +2397,7 @@ function getAllowedSectionsForCurrentUser() {
 function renderToolbar() {
   const config = SECTION_CONFIG[ui.activeSection];
   el.pageTitle.textContent = config.title;
+  if (el.periodFilter) el.periodFilter.hidden = ["revenue", "recruiter-performance", "leaderboard", "team-dashboard"].includes(ui.activeSection);
   el.searchInput.placeholder = canCurrentUserAccessFounderWorkspace()
     ? "Search candidates, jobs, clients"
     : "Search my candidates and assigned jobs";
@@ -2442,7 +2480,7 @@ function renderSection() {
   }
 
   if (section === "team-dashboard") {
-    el.sectionContainer.innerHTML = renderTeamDashboardSection();
+    el.sectionContainer.innerHTML = renderRecruitingAnalyticsSection("team");
     return;
   }
 
@@ -2458,12 +2496,12 @@ function renderSection() {
   }
 
   if (section === "recruiter-performance") {
-    el.sectionContainer.innerHTML = renderRecruiterPerformanceSection();
+    el.sectionContainer.innerHTML = renderRecruitingAnalyticsSection("recruiter");
     return;
   }
 
   if (section === "leaderboard") {
-    el.sectionContainer.innerHTML = renderLeaderboardSection();
+    el.sectionContainer.innerHTML = renderRecruitingAnalyticsSection("leaderboard");
     return;
   }
 
@@ -3884,31 +3922,22 @@ function renderRecruiterDashboardPerformance() {
   `;
 }
 
-function renderOnboardedRevenueTracker() {
+function renderOnboardedRevenueTracker(finance = getFinanceContext()) {
   if (!canCurrentUserAccessExecutiveFinance()) return "";
-  const rows = getOnboardedRevenueRows();
-  const billableRows = rows.filter((row) => row.engagementType !== "Contractual" || row.billingEnabled);
+  const rows = getOnboardedRevenueRows(finance);
   const missingClientAssignments = rows.filter((row) => !row.clientId);
-  const totalRevenue = billableRows.reduce((acc, item) => acc + item.revenue, 0);
-  const totalCost = billableRows.reduce((acc, item) => acc + item.cost, 0);
-  const totalMargin = totalRevenue - totalCost;
-  const contractualRows = billableRows.filter((item) => item.engagementType === "Contractual");
-  const contractualRevenue = contractualRows.reduce((acc, item) => acc + item.revenue, 0);
-  const contractualCost = contractualRows.reduce((acc, item) => acc + item.cost, 0);
-  const contractualMargin = contractualRevenue - contractualCost;
-  const contractualByTa = getContractualRevenueByTa(contractualRows);
 
   return `
     <section class="panel">
       <div class="section-heading-row">
         <div>
           <h2 class="panel-title">Onboarded Revenue & Margin</h2>
-          <p class="panel-subtitle">Only Active Onboarded C2C placements are included in calculated totals. Use Not started for a planned contract that has not begun billing; a passed contract end date moves it to Contract Closed and stops new calculations. FTE amounts are recognised once on the placement date.</p>
+          <p class="panel-subtitle">Editing the deployments in ${escapeHtml(finance.selectedPeriodLabel)} with the filters above. C2C inputs are monthly rates; FTE inputs are one-time fees. Summary amounts are recognised for this period. Changes to C2C rates apply from the project start and can change historical totals.</p>
         </div>
         <div class="tracker-summary">
-          <span>Overall Revenue ${formatCurrency(totalRevenue)}</span>
-          <span>Overall Cost ${formatCurrency(totalCost)}</span>
-          <span>Overall Margin ${formatCurrency(totalMargin)}</span>
+          <span>Recognised revenue ${formatCurrency(finance.total.revenue)}</span>
+          <span>Recognised cost ${formatCurrency(finance.total.cost)}</span>
+          <span>Recognised margin ${formatCurrency(finance.total.margin)}</span>
         </div>
       </div>
       ${
@@ -3925,7 +3954,7 @@ function renderOnboardedRevenueTracker() {
                   // recruiter ownership here: executives need to correct finance
                   // for every deployed candidate, including another TA's rows.
                   const editable = canCurrentUserAccessExecutiveFinance();
-                  const draftValue = (field, savedValue = "") => getFinanceEditDraftValue(row.candidateId, field, savedValue);
+                  const draftValue = (field, savedValue = "") => getFinanceEditDraftValue(row.placementId, field, savedValue);
                   const clientId = draftValue("clientId", row.clientId);
                   const projectStartDate = draftValue("projectStartDate", row.projectStartDate || "");
                   const billingStatus = draftValue("billingStatus", row.billingStatus || "Not Started");
@@ -3936,9 +3965,9 @@ function renderOnboardedRevenueTracker() {
                   const cost = draftValue("cost", String(Number(row.cost || 0)));
                   const isContractual = row.engagementType === "Contractual";
                   return `
-                    <article class="finance-editor-card">
+                    <article class="finance-editor-card" data-finance-placement-id="${escapeHtml(row.placementId)}">
                       <div class="finance-editor-card-head">
-                        <div class="finance-editor-person"><strong>${escapeHtml(row.candidateName)}</strong><span>${escapeHtml(row.jobTitle)}</span><span>TA · ${escapeHtml(row.recruiter)}</span></div>
+                        <div class="finance-editor-person"><strong>${escapeHtml(row.candidateName)}</strong><span>${escapeHtml(row.jobTitle)}</span><span>TA · ${escapeHtml(row.recruiter)}</span>${row.multiplePlacements ? '<span>Multiple placements · check client and dates for this record</span>' : ""}</div>
                         <div class="finance-editor-status"><span class="badge ${isContractual ? "yellow" : "green"}">${escapeHtml(row.engagementType)}</span><span class="muted-cell">${escapeHtml(row.contractStatus)}</span></div>
                       </div>
                       <div class="finance-editor-fields">
@@ -3947,29 +3976,16 @@ function renderOnboardedRevenueTracker() {
                         ${isContractual ? `<label><span>Billing status</span><select class="tracker-input" data-finance-field="billingStatus" data-candidate-id="${escapeHtml(row.candidateId)}" ${editable ? "" : "disabled"}><option value="Not Started" ${billingStatus === "Not Started" ? "selected" : ""}>Not started</option><option value="Active" ${billingStatus === "Active" ? "selected" : ""}>Active</option></select></label><label><span>Billable start</span><input class="tracker-input" type="date" data-finance-field="billableStartDate" data-candidate-id="${escapeHtml(row.candidateId)}" value="${escapeHtml(String(billableStartDate))}" ${editable ? "" : "disabled"} /></label><label><span>Contract end</span><input class="tracker-input" type="date" data-finance-field="projectEndDate" data-candidate-id="${escapeHtml(row.candidateId)}" value="${escapeHtml(String(projectEndDate))}" ${editable ? "" : "disabled"} /></label>` : ""}
                         <label><span>${isContractual ? "Monthly bill" : "FTE fee"}</span><input class="tracker-input" type="number" min="0" data-finance-field="revenue" data-candidate-id="${escapeHtml(row.candidateId)}" value="${escapeHtml(String(revenue))}" ${editable ? "" : "disabled"} /></label>
                         <label><span>${isContractual ? "Monthly cost" : "FTE cost"}</span><input class="tracker-input" type="number" min="0" data-finance-field="cost" data-candidate-id="${escapeHtml(row.candidateId)}" value="${escapeHtml(String(cost))}" ${editable ? "" : "disabled"} /></label>
-                        <div class="finance-editor-margin"><span>Margin</span><strong>${formatCurrency(row.margin)}</strong><small>${formatPercent(row.marginPercent)} margin</small></div>
+                        <div class="finance-editor-margin"><span>${isContractual ? "Monthly margin" : "FTE margin"}</span><strong>${formatCurrency(row.margin)}</strong><small>${formatPercent(row.marginPercent)} margin</small></div>
                       </div>
-                      <div class="finance-editor-actions"><button class="tool-btn" type="button" data-action="save-placement-finance" data-candidate-id="${escapeHtml(row.candidateId)}" ${editable ? "" : "disabled"}>Save finance</button></div>
+                      <div class="finance-editor-actions"><button class="tool-btn" type="button" data-action="save-placement-finance" data-candidate-id="${escapeHtml(row.candidateId)}" data-placement-id="${escapeHtml(row.placementId)}" ${editable ? "" : "disabled"}>Save finance</button></div>
                     </article>
                   `;
                 })
                 .join("")
-            : `<div class="empty finance-editor-empty">No onboarded candidates yet. Move candidates to Onboarded to track revenue and margin.</div>`
+            : `<div class="empty finance-editor-empty">No onboarded deployments match the current filters.</div>`
         }
       </div>
-      ${
-        contractualRows.length
-          ? `<div class="contract-finance-summary">
-              <div class="section-heading-row">
-                <div><h3 class="jobs-block-title">Contractual project totals</h3><p class="panel-subtitle">Actual revenue and margin from C2C/C2H placements, grouped by TA.</p></div>
-                <div class="tracker-summary"><span>Revenue ${formatCurrency(contractualRevenue)}</span><span>Cost ${formatCurrency(contractualCost)}</span><span>Margin ${formatCurrency(contractualMargin)}</span></div>
-              </div>
-              <div class="table-wrap"><table><thead><tr><th>TA</th><th>Active Projects</th><th>Completed Projects</th><th>Revenue</th><th>Cost</th><th>Margin</th></tr></thead><tbody>
-                ${contractualByTa.map((row) => `<tr><td><strong>${escapeHtml(row.recruiter)}</strong></td><td>${row.activeProjects}</td><td>${row.completedProjects}</td><td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.cost)}</td><td>${formatCurrency(row.margin)}<br /><span class="muted-cell">${formatPercent(row.marginPercent)}</span></td></tr>`).join("")}
-              </tbody></table></div>
-            </div>`
-          : ""
-      }
     </section>
   `;
 }
@@ -6658,6 +6674,119 @@ function renderReportingManagerSelect({ managerId = "", excludedUserId = "", id,
   `;
 }
 
+function getAnalyticsDate(value) {
+  const text = String(value || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  const date = new Date(text);
+  if (!text || Number.isNaN(date.getTime())) return "";
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(date);
+  const values = Object.fromEntries(parts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function isAnalyticsDateInPeriod(value, bounds) {
+  const date = getAnalyticsDate(value);
+  return Boolean(date && date >= bounds.startDate && date <= bounds.endDate);
+}
+
+function getRecruitingCandidateEvents(candidate, interviews, placement, bounds, filters = {}) {
+  const history = Array.isArray(candidate?.parsedData?.stageHistory) ? candidate.parsedData.stageHistory : [];
+  const reached = (stage) => history.some((event) => event?.newStage === stage && (!filters.jobId || filters.jobId === "all" || String(event.jobId || "") === filters.jobId) && (!filters.clientId || filters.clientId === "all" || String(event.clientId || "") === filters.clientId) && isAnalyticsDateInPeriod(event.movementDate || event.timestamp, bounds));
+  const placements = Array.isArray(placement) ? placement : placement ? [placement] : [];
+  const starts = placements.map((item) => getPlacementRecognitionDate(item)).filter(Boolean);
+  const joined = starts.length ? starts.some((start) => isAnalyticsDateInPeriod(start, bounds)) : reached("Onboarded");
+  return {
+    added: isAnalyticsDateInPeriod(candidate.createdAt, bounds),
+    qualified: reached("Qualified"),
+    submitted: reached("Submitted"),
+    offers: reached("Offer"),
+    joined,
+    interviews: interviews.filter((interview) => String(interview.candidateId) === String(candidate.id) && isAnalyticsDateInPeriod(interview.scheduledAt, bounds)).length
+  };
+}
+
+function getRecruitingAnalytics() {
+  const filter = ui.performance;
+  const bounds = getAnalyticsPeriodBounds(filter.period);
+  const interviews = state.interviews.filter((interview) => (filter.jobId === "all" || String(interview.jobId || "") === filter.jobId) && (filter.clientId === "all" || String(findById(state.jobs, interview.jobId)?.clientId || "") === filter.clientId));
+  const accessible = state.candidates.filter((candidate) => !isCandidateDeleted(candidate) && canCurrentUserAccessCandidate(candidate));
+  const candidates = accessible.map((candidate) => {
+    const placements = state.placements.filter((item) => String(item.candidateId) === String(candidate.id));
+    const links = placements.length ? placements.map((placement) => { const job = findById(state.jobs, placement.jobId || candidate.jobId); return { placement, job, jobId: String(job?.id || placement.jobId || candidate.jobId || ""), clientId: String(placement.clientId || job?.clientId || "") }; }) : [{ placement: null, job: findById(state.jobs, candidate.jobId), jobId: String(candidate.jobId || ""), clientId: String(findById(state.jobs, candidate.jobId)?.clientId || "") }];
+    const matchingLinks = links.filter((link) => (filter.clientId === "all" || link.clientId === filter.clientId) && (filter.jobId === "all" || link.jobId === filter.jobId));
+    const link = matchingLinks[0] || links[0];
+    const owner = state.users.find((user) => [user.name, user.email].some((value) => normalizePersonKey(value) === normalizePersonKey(candidate.recruiter)));
+    return { candidate, placement: link.placement, job: link.job, links, matchesLink: matchingLinks.length > 0, owner, recruiter: String(owner?.name || candidate.recruiter || "Unassigned"), team: String(owner?.team || "Unassigned"), jobId: link.jobId, clientId: link.clientId, stage: getPipelineBoardStage(candidate), events: getRecruitingCandidateEvents(candidate, interviews, matchingLinks.map((item) => item.placement).filter(Boolean), bounds, filter) };
+  });
+  const scoped = candidates.filter((row) => (filter.team === "all" || row.team === filter.team) && (filter.recruiter === "all" || row.recruiter === filter.recruiter) && row.matchesLink && (filter.stage === "all" || row.stage === filter.stage) && (!ui.search || `${row.candidate.name} ${row.recruiter} ${row.team} ${row.job?.title || ""}`.toLowerCase().includes(ui.search)));
+  const grouped = new Map();
+  scoped.forEach((row) => {
+    const item = grouped.get(row.recruiter) || { name: row.recruiter, team: row.team, monthlyTarget: row.owner ? normalizeMonthlyTarget(row.owner.monthlyTarget, row.owner.role) : 0, candidates: 0, qualified: 0, submitted: 0, interviews: 0, offers: 0, joined: 0, cohortJoined: 0, active: 0, revenue: 0, cost: 0, members: [] };
+    const e = row.events;
+    item.candidates += Number(e.added); item.qualified += Number(e.qualified); item.submitted += Number(e.submitted); item.interviews += e.interviews; item.offers += Number(e.offers); item.joined += Number(e.joined); item.cohortJoined += Number(e.added && e.joined);
+    item.active += Number(!PIPELINE_INACTIVE_STAGES.has(row.candidate.stage));
+    item.members.push(row);
+    grouped.set(row.recruiter, item);
+  });
+  if (canCurrentUserAccessExecutiveFinance()) {
+    const ids = new Set(scoped.map((row) => String(row.candidate.id)));
+    buildFinanceLedger().filter((entry) => ids.has(entry.candidateId) && (filter.clientId === "all" || entry.clientId === filter.clientId) && (filter.jobId === "all" || entry.jobId === filter.jobId) && isFinanceEntryInPeriod(entry, filter.period)).forEach((entry) => {
+      const row = scoped.find((item) => String(item.candidate.id) === entry.candidateId);
+      const item = row && grouped.get(row.recruiter);
+      if (item) { item.revenue += entry.revenue; item.cost += entry.cost; }
+    });
+  }
+  const rows = [...grouped.values()].map((row) => ({ ...row, margin: row.revenue - row.cost, conversion: row.candidates ? Math.round(row.cohortJoined / row.candidates * 100) : null })).sort((a,b) => b.joined - a.joined || b.submitted - a.submitted || b.interviews - a.interviews || b.candidates - a.candidates || a.name.localeCompare(b.name));
+  return { candidates, scoped, rows, bounds, periodLabel: getFinancePeriodLabel(filter.period) };
+}
+
+function renderRecruitingAnalyticsFilters(data) {
+  const filter = ui.performance;
+  const options = (items, selected) => [...new Set(items.filter(Boolean))].sort((a,b) => String(a).localeCompare(String(b))).map((item) => `<option value="${escapeHtml(item)}" ${String(item) === String(selected) ? "selected" : ""}>${escapeHtml(item)}</option>`).join("");
+  const links = data.candidates.flatMap((row) => row.links);
+  const jobs = [...new Map(links.filter((link) => link.jobId).map((link) => [link.jobId, link.job?.title || link.jobId])).entries()];
+  const clients = [...new Map(links.filter((link) => link.clientId).map((link) => [link.clientId, findById(state.clients, link.clientId)?.name || link.clientId])).entries()];
+  const current = getFinancePeriod(getFinanceTodayISO());
+  const months = Array.from({ length: 36 }, (_, index) => getFinanceMonthKeyOffset(current.monthKey, -index));
+  const quarters = [...new Map(months.map((month) => { const period = getFinancePeriod(`${month}-01`); return [period.quarterKey, period]; })).values()];
+  const financialYears = [...new Set(months.map((month) => getFinancePeriod(`${month}-01`).financialYearStart))];
+  const historicalPeriods = `<optgroup label="Financial year · Apr–Mar">${financialYears.map((year) => `<option value="fy:${year}" ${filter.period === `fy:${year}` ? "selected" : ""}>FY ${year}–${String(year + 1).slice(-2)}</option>`).join("")}</optgroup><optgroup label="Financial quarter">${quarters.map((period) => `<option value="${period.quarterKey}" ${filter.period === period.quarterKey ? "selected" : ""}>${escapeHtml(period.quarterLabel)}</option>`).join("")}</optgroup><optgroup label="Month">${months.map((month) => `<option value="fm:${month}" ${filter.period === `fm:${month}` ? "selected" : ""}>${escapeHtml(getFinanceMonthLabel(month))}</option>`).join("")}</optgroup>`;
+  const idOptions = (items, selected) => items.sort((a,b) => a[1].localeCompare(b[1])).map(([id, label]) => `<option value="${escapeHtml(id)}" ${id === selected ? "selected" : ""}>${escapeHtml(label)}</option>`).join("");
+  const chips = [data.periodLabel, filter.team === "all" ? "All teams" : filter.team, filter.recruiter === "all" ? "All recruiters" : filter.recruiter, filter.clientId === "all" ? "All clients" : clients.find(([id]) => id === filter.clientId)?.[1] || "Selected client", filter.jobId === "all" ? "All jobs" : jobs.find(([id]) => id === filter.jobId)?.[1] || "Selected job", filter.stage === "all" ? "All current stages" : filter.stage, ui.search ? `Search: ${ui.search}` : ""].filter(Boolean);
+  return `<section class="panel finance-filter-panel"><div class="section-heading-row"><div><p class="panel-kicker">Recruiting analytics</p><h2 class="panel-title">Filters &amp; scope</h2><p class="panel-subtitle">Client and job select candidates by linked placements or jobs; stage and recruiter use current values. Historical stage events may not identify their job.</p></div><button class="tool-btn" type="button" data-action="clear-performance-filters">Reset filters</button></div><div class="finance-filters"><label><span>Period</span><select data-performance-filter="period"><option value="current-month" ${filter.period === "current-month" ? "selected" : ""}>Current month</option><option value="previous-month" ${filter.period === "previous-month" ? "selected" : ""}>Previous month</option><option value="current-quarter" ${filter.period === "current-quarter" ? "selected" : ""}>Current quarter</option><option value="previous-quarter" ${filter.period === "previous-quarter" ? "selected" : ""}>Previous quarter</option><option value="fytd" ${filter.period === "fytd" ? "selected" : ""}>FY to date</option><option value="all" ${filter.period === "all" ? "selected" : ""}>All time</option>${historicalPeriods}</select></label><label><span>Team</span><select data-performance-filter="team"><option value="all">All teams</option>${options(data.candidates.map((row) => row.team), filter.team)}</select></label><label><span>Recruiter</span><select data-performance-filter="recruiter"><option value="all">All recruiters</option>${options(data.candidates.map((row) => row.recruiter), filter.recruiter)}</select></label><label><span>Client</span><select data-performance-filter="clientId"><option value="all">All clients</option>${idOptions(clients, filter.clientId)}</select></label><label><span>Job</span><select data-performance-filter="jobId"><option value="all">All jobs</option>${idOptions(jobs, filter.jobId)}</select></label><label><span>Current stage</span><select data-performance-filter="stage"><option value="all">All stages</option>${options(data.candidates.map((row) => row.stage), filter.stage)}</select></label></div><div class="analytics-filter-chips" aria-label="Selected recruiting filters">${chips.map((chip) => `<span>${escapeHtml(chip)}</span>`).join("")}</div></section>`;
+}
+
+function renderRecruitingAnalyticsSection(mode) {
+  const data = getRecruitingAnalytics();
+  const canViewFinance = canCurrentUserAccessExecutiveFinance();
+  const sum = (key) => data.rows.reduce((total, row) => total + row[key], 0);
+  const cohortConversion = sum("candidates") ? `${Math.round(sum("cohortJoined") / sum("candidates") * 100)}%` : "No cohort data";
+  const title = mode === "team" ? "Team performance" : mode === "leaderboard" ? "Recruiter leaderboard" : "Recruiter performance";
+  const teams = new Map();
+  data.rows.forEach((row) => { const team = teams.get(row.team) || { name: row.team, candidates: 0, submitted: 0, interviews: 0, offers: 0, joined: 0, cohortJoined: 0, revenue: 0, cost: 0, members: [] }; ["candidates", "submitted", "interviews", "offers", "joined", "cohortJoined", "revenue", "cost"].forEach((key) => { team[key] += row[key]; }); team.members.push(...row.members); teams.set(row.team, team); });
+  const displayRows = mode === "team" ? [...teams.values()].map((team) => ({ ...team, team: team.name, margin: team.revenue - team.cost, conversion: team.candidates ? Math.round(team.cohortJoined / team.candidates * 100) : null })).sort((a,b) => b.joined - a.joined || b.submitted - a.submitted || b.interviews - a.interviews || b.candidates - a.candidates || a.name.localeCompare(b.name)) : data.rows;
+  const isOneMonth = getFinanceMonthKey(data.bounds.startDate) === getFinanceMonthKey(data.bounds.endDate);
+  const targetColumns = mode !== "team";
+  const breakdown = displayRows.map((row) => {
+    const detail = row.members.filter((member) => member.events.added || member.events.submitted || member.events.interviews || member.events.offers || member.events.joined).map((member) => `<li>${escapeHtml(member.candidate.name)} · ${[member.events.added && "added", member.events.submitted && "submitted", member.events.interviews && `${member.events.interviews} interview(s)`, member.events.offers && "offer", member.events.joined && "joined"].filter(Boolean).join(" · ")}</li>`).join("");
+    const target = row.monthlyTarget ? `${row.monthlyTarget}${isOneMonth ? ` · ${formatPercent(row.candidates / row.monthlyTarget * 100)}` : " · monthly reference"}` : "Not set";
+    return `<tr><td><details><summary>${escapeHtml(row.name)}</summary><ul>${detail || "<li>No dated activity in this period.</li>"}</ul></details>${mode !== "team" ? `<span class="muted-cell">${escapeHtml(row.team)}</span>` : ""}</td><td>${row.candidates}</td><td>${row.submitted}</td><td>${row.interviews}</td><td>${row.offers}</td><td>${row.joined}</td><td>${row.conversion == null ? "No cohort data" : formatPercent(row.conversion)}</td>${targetColumns ? `<td>${escapeHtml(target)}</td>` : ""}${canViewFinance ? `<td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.margin)}</td>` : ""}</tr>`;
+  }).join("");
+  return `
+    ${renderRecruitingAnalyticsFilters(data)}
+    <section class="panel">
+      <div class="section-heading-row"><div><h2 class="panel-title">${title}</h2><p class="panel-subtitle">${escapeHtml(data.periodLabel)} · ranked by joins, then submissions, interviews and candidates added. Attribution uses the candidate’s current recruiter.</p></div></div>
+      <div class="metrics-grid">${metricCard("Candidates added", sum("candidates"))}${metricCard("Candidates submitted", sum("submitted"))}${metricCard("Interview rounds scheduled", sum("interviews"))}${metricCard("Candidates offered", sum("offers"))}${metricCard("Candidates joined", sum("joined"))}${metricCard("Same-period cohort conversion", cohortConversion)}${canViewFinance ? metricCard("Recognised revenue", formatCurrency(sum("revenue"))) : ""}</div>
+      <p class="panel-subtitle">Conversion = candidates added and joined within the selected period ÷ candidates added in that period. Submissions and offers use recorded stage changes; interviews use scheduled dates; joins use saved placement dates or a recorded onboarding event when no placement date exists. When a job or client filter is selected, events without that recorded association are excluded. Missing historical events are not inferred. Monthly targets use the current saved target, not a historical snapshot.</p>
+    </section>
+    <section class="panel"><h2 class="panel-title">${mode === "team" ? "Team breakdown" : "Recruiter breakdown"}</h2>
+      <div class="graph-grid">${horizontalChart("Joins", "Candidates joined in the selected period", displayRows.map((row) => ({ label: row.name, value: row.joined, meta: `${row.submitted} submitted` })))}${horizontalChart("Submissions", "Candidates with a recorded submission stage change", displayRows.map((row) => ({ label: row.name, value: row.submitted, meta: `${row.interviews} interview rounds` })))}</div>
+      <div class="table-wrap"><table><thead><tr><th>${mode === "team" ? "Team" : "Recruiter"}</th><th>Added</th><th>Submitted</th><th>Interviews</th><th>Offers</th><th>Joined</th><th>Cohort conversion</th>${targetColumns ? "<th>Monthly target</th>" : ""}${canViewFinance ? "<th>Recognised revenue</th><th>Margin</th>" : ""}</tr></thead><tbody>${breakdown || `<tr><td colspan="${7 + Number(targetColumns) + (canViewFinance ? 2 : 0)}" class="empty">No recruiting activity matches these filters.</td></tr>`}</tbody></table></div>
+    </section>
+    ${mode === "team" ? `<section class="panel"><h2 class="panel-title">Access Categories</h2><div class="table-wrap"><table><thead><tr><th>Category</th><th>Users</th><th>Allowed Scope</th><th>Key Controls</th></tr></thead><tbody>${getAccessControlRows().map((row) => `<tr><td>${statusBadge(row.role)}</td><td>${row.count}</td><td>${escapeHtml(row.scope)}</td><td>${escapeHtml(row.controls)}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
+  `;
+}
+
 function renderTeamDashboardSection() {
   const canViewFinance = canCurrentUserAccessExecutiveFinance();
   const rows = getRecruiterPerformanceRows({ currentMonthOnly: true });
@@ -7073,12 +7202,12 @@ function getTeamPerformanceRows(recruiterRows) {
     .sort((a, b) => b.revenue - a.revenue || b.joined - a.joined || b.submitted - a.submitted);
 }
 
-function getOnboardedRevenueRows() {
-  return state.candidates
-    .filter((candidate) => !isCandidateDeleted(candidate) && candidate.stage === "Onboarded")
-    .filter((candidate) => canCurrentUserAccessCandidate(candidate))
-    .map((candidate) => {
-      const placement = findPlacementForCandidate(candidate.id);
+function getOnboardedRevenueRows(finance = getFinanceContext()) {
+  return finance.placements
+    .map((scope) => {
+      const candidate = findById(state.candidates, scope.candidateId);
+      if (!candidate || isCandidateDeleted(candidate) || candidate.stage !== "Onboarded" || !canCurrentUserAccessCandidate(candidate)) return null;
+      const placement = state.placements.find((item) => String(item.id) === String(scope.placementId)) || null;
       const job = findById(state.jobs, placement?.jobId || candidate.jobId);
       const engagementType = getPlacementEngagementType(placement, job, candidate);
       const revenue = getPlacementRevenue(placement);
@@ -7091,13 +7220,15 @@ function getOnboardedRevenueRows() {
 
       return {
         candidateId: candidate.id,
+        placementId: scope.placementId,
+        multiplePlacements: state.placements.filter((item) => String(item.candidateId) === String(candidate.id)).length > 1,
         candidateName: candidate.name,
         recruiter: placement?.recruiter || candidate.recruiter || "Unassigned",
         jobId: placement?.jobId || candidate.jobId || "",
         jobTitle: job?.title || candidate.jobId || "Unassigned",
         clientId,
         clientName: client?.name || "",
-        date: placement?.date || todayISO(),
+        date: placement?.date || "",
         engagementType,
         projectStartDate,
         billableStartDate: String(placement?.billableStartDate || projectStartDate || ""),
@@ -7111,8 +7242,7 @@ function getOnboardedRevenueRows() {
         margin,
         marginPercent: revenue ? Math.round((margin / revenue) * 100) : 0
       };
-    })
-    .filter((row) => inSelectedPeriod(row.projectEndDate || row.projectStartDate || row.date) && matchesSearch(`${row.candidateName} ${row.recruiter} ${row.jobTitle}`))
+    }).filter(Boolean)
     .sort((a, b) => String(b.projectEndDate || b.projectStartDate || b.date).localeCompare(String(a.projectEndDate || a.projectStartDate || a.date)) || a.candidateName.localeCompare(b.candidateName));
 }
 
@@ -7215,7 +7345,7 @@ function saveTaTargetRow(userId) {
   saveAndRender();
 }
 
-function savePlacementFinanceRow(candidateId) {
+function savePlacementFinanceRow(candidateId, placementId = "") {
   if (!canCurrentUserAccessExecutiveFinance()) {
     alert("Only the CEO and Managing Director can update revenue or margin.");
     return;
@@ -7223,19 +7353,24 @@ function savePlacementFinanceRow(candidateId) {
   const candidate = findById(state.candidates, candidateId);
   if (!candidate) return;
 
-  const revenueInput = findFinanceInput("revenue", candidate.id);
-  const costInput = findFinanceInput("cost", candidate.id);
-  const startDateInput = findFinanceInput("projectStartDate", candidate.id);
-  const endDateInput = findFinanceInput("projectEndDate", candidate.id);
-  const recognitionDateInput = findFinanceInput("recognitionDate", candidate.id);
-  const clientInput = findFinanceInput("clientId", candidate.id);
-  const billingStatusInput = findFinanceInput("billingStatus", candidate.id);
-  const billableStartDateInput = findFinanceInput("billableStartDate", candidate.id);
-  const draftValue = (field, input, fallback = "") => getFinanceEditDraftValue(candidate.id, field, input?.value ?? fallback);
+  const draftKey = placementId || candidate.id;
+  const revenueInput = findFinanceInput("revenue", candidate.id, placementId);
+  const costInput = findFinanceInput("cost", candidate.id, placementId);
+  const startDateInput = findFinanceInput("projectStartDate", candidate.id, placementId);
+  const endDateInput = findFinanceInput("projectEndDate", candidate.id, placementId);
+  const recognitionDateInput = findFinanceInput("recognitionDate", candidate.id, placementId);
+  const clientInput = findFinanceInput("clientId", candidate.id, placementId);
+  const billingStatusInput = findFinanceInput("billingStatus", candidate.id, placementId);
+  const billableStartDateInput = findFinanceInput("billableStartDate", candidate.id, placementId);
+  const draftValue = (field, input, fallback = "") => getFinanceEditDraftValue(draftKey, field, input?.value ?? fallback);
   const revenue = normalizeMoneyValue(draftValue("revenue", revenueInput));
   const cost = normalizeMoneyValue(draftValue("cost", costInput));
   const margin = revenue - cost;
-  let placement = findPlacementForCandidate(candidate.id);
+  let placement = placementId && !placementId.startsWith("missing:") ? findById(state.placements, placementId) : placementId ? null : findPlacementForCandidate(candidate.id);
+  if ((placementId && !placementId.startsWith("missing:") && (!placement || String(placement.candidateId) !== String(candidate.id))) || (placementId.startsWith("missing:") && (placementId !== `missing:${candidate.id}` || findPlacementForCandidate(candidate.id)))) {
+    alert("This placement changed. Refresh the ledger before saving.");
+    return;
+  }
   const job = findById(state.jobs, placement?.jobId || candidate.jobId);
   const engagementType = getPlacementEngagementType(placement, job, candidate);
   const projectStartDate = String(draftValue("projectStartDate", startDateInput, placement?.projectStartDate || placement?.startDate || "")).trim();
@@ -7326,7 +7461,7 @@ function savePlacementFinanceRow(candidateId) {
   candidate.stage = "Onboarded";
 
   recordActivity("revenue", `${engagementType === "Contractual" ? `C2C ${billingStatus.toLowerCase()} billing` : "FTE one-time fee"} updated for ${candidate.name}: ${formatCurrency(revenue)} revenue, ${formatCurrency(margin)} margin${billableStartDate && billingStatus === "Active" ? ` · billing started ${billableStartDate}` : ""}${projectEndDate ? ` · closed ${projectEndDate}` : ""}`);
-  clearFinanceEditDraft(candidate.id);
+  clearFinanceEditDraft(draftKey);
   saveAndRender();
 }
 
@@ -7360,19 +7495,20 @@ function getPlacementActualWorkedDays(placement, monthKey) {
   return Number.isInteger(days) && days >= 0 ? days : null;
 }
 
-function saveContractWorkdays(candidateId, monthKey) {
+function saveContractWorkdays(candidateId, monthKey, placementId = "") {
   if (!canCurrentUserAccessExecutiveFinance()) {
     alert("Only the CEO and Managing Director can update contractual workdays.");
     return;
   }
   const candidate = findById(state.candidates, candidateId);
-  const placement = findPlacementForCandidate(candidateId);
-  if (!candidate || !placement || !/^\d{4}-\d{2}$/.test(String(monthKey || ""))) return;
+  const placement = placementId ? findById(state.placements, placementId) : findPlacementForCandidate(candidateId);
+  if (!candidate || !placement || String(placement.candidateId) !== String(candidateId) || !/^\d{4}-\d{2}$/.test(String(monthKey || ""))) return;
   const job = findById(state.jobs, placement.jobId || candidate.jobId);
   if (getPlacementEngagementType(placement, job, candidate) !== "Contractual") return;
 
   const workdays = getContractWorkdayContext(placement, monthKey, getFinanceTodayISO());
-  const inputValue = getFinanceWorkdayDraftValue(candidateId, monthKey, "");
+  const draftKey = placementId || candidateId;
+  const inputValue = getFinanceWorkdayDraftValue(draftKey, monthKey, "");
   const actualWorkedDays = Number(inputValue);
   if (!Number.isInteger(actualWorkedDays) || actualWorkedDays < 0 || actualWorkedDays > workdays.eligibleWorkingDays) {
     alert(`Enter whole actual worked days from 0 to ${workdays.eligibleWorkingDays} for ${getFinanceMonthLabel(monthKey)}.`);
@@ -7385,7 +7521,7 @@ function saveContractWorkdays(candidateId, monthKey) {
     { monthKey, workedDays: actualWorkedDays, savedAt: new Date().toISOString(), savedBy: getCurrentUser()?.name || "Executive finance" }
   ].sort((left, right) => String(left.monthKey).localeCompare(String(right.monthKey)));
   recordActivity("revenue", `Actual C2C workdays saved for ${candidate.name}: ${actualWorkedDays}/${workdays.eligibleWorkingDays} billable weekdays in ${getFinanceMonthLabel(monthKey)}.`);
-  clearFinanceWorkdayDraft(candidateId, monthKey);
+  clearFinanceWorkdayDraft(draftKey, monthKey);
   saveAndRender();
 }
 
@@ -7395,9 +7531,9 @@ function findDashboardInput(field, userId) {
   );
 }
 
-function findFinanceInput(field, candidateId) {
+function findFinanceInput(field, candidateId, placementId = "") {
   return Array.from(el.sectionContainer.querySelectorAll("[data-finance-field]")).find(
-    (input) => input.dataset.financeField === field && input.dataset.candidateId === candidateId
+    (input) => input.dataset.financeField === field && input.dataset.candidateId === candidateId && (!placementId || input.closest("[data-finance-placement-id]")?.dataset.financePlacementId === placementId)
   );
 }
 
@@ -7681,7 +7817,10 @@ function normalizeStageHistory(items) {
       actorRole: String(item.actorRole || ""),
       comment: String(item.comment || ""),
       source: String(item.source || "ATS"),
-      timestamp: String(item.timestamp || new Date().toISOString())
+      movementDate: String(item.movementDate || ""),
+      jobId: String(item.jobId || ""),
+      clientId: String(item.clientId || ""),
+      timestamp: String(item.timestamp || "")
     }))
     .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 }
@@ -8925,6 +9064,7 @@ function getQuarterBucket(value) {
 }
 
 function calculateGrowth(current, previous) {
+  if (current == null || previous == null) return null;
   const currentValue = Number(current);
   const previousValue = Number(previous);
   if (!Number.isFinite(currentValue) || !Number.isFinite(previousValue) || previousValue === 0) return null;
@@ -8932,7 +9072,7 @@ function calculateGrowth(current, previous) {
 }
 
 function formatGrowth(value) {
-  if (!Number.isFinite(Number(value))) return "Need comparison data";
+  if (value == null || !Number.isFinite(Number(value))) return "No comparison available";
   const rounded = Math.round(Number(value));
   return `${rounded >= 0 ? "+" : ""}${rounded}%`;
 }
@@ -9128,6 +9268,59 @@ function isFinanceEntryInPeriod(entry, period = "all", asOf = getFinanceTodayISO
   return period === `fy:${entry.financialYearStart}` || period === entry.quarterKey || period === `fm:${entry.monthKey}`;
 }
 
+function getAnalyticsPeriodBounds(period = "all", asOf = getFinanceTodayISO()) {
+  const current = getFinancePeriod(asOf);
+  if (!current) return { startDate: "0001-01-01", endDate: asOf };
+  if (period === "all") return { startDate: "0001-01-01", endDate: "9999-12-31" };
+  if (period === "fytd") return { startDate: `${current.financialYearStart}-04-01`, endDate: asOf };
+  if (period === "current-month" || period === "previous-month" || String(period).startsWith("fm:")) {
+    const month = period === "current-month" ? current.monthKey : period === "previous-month" ? getPreviousFinanceMonthKey(asOf) : String(period).slice(3);
+    return getFinanceMonthBounds(month) || { startDate: asOf, endDate: asOf };
+  }
+  if (period === "current-quarter" || period === "previous-quarter" || String(period).startsWith("fq:")) {
+    const key = period === "current-quarter" ? current.quarterKey : period === "previous-quarter" ? getPreviousFinanceQuarterKey(asOf) : period;
+    const months = getFinanceQuarterMonthKeys(key);
+    return months.length ? { startDate: getFinanceMonthBounds(months[0]).startDate, endDate: getFinanceMonthBounds(months[2]).endDate } : { startDate: asOf, endDate: asOf };
+  }
+  if (String(period).startsWith("fy:")) {
+    const year = Number(String(period).slice(3));
+    if (Number.isInteger(year) && year > 0) return { startDate: `${year}-04-01`, endDate: `${year + 1}-03-31` };
+  }
+  return { startDate: asOf, endDate: asOf };
+}
+
+function matchesAnalyticsLifecycle(row, status, basis, bounds) {
+  if (status === "all") return true;
+  if (row.engagementType !== "Contractual") return false;
+  if (basis !== "period") return row.contractStatus === status;
+  if (status === "Closed") return Boolean(row.endDate && row.endDate >= bounds.startDate && row.endDate <= bounds.endDate);
+  if (status === "Scheduled") return Boolean(!row.billingEnabled || !row.startDate || row.startDate > bounds.endDate) && !(row.endDate && row.endDate < bounds.startDate);
+  if (status === "Active") return Boolean(row.billingEnabled && row.startDate && row.startDate <= bounds.endDate && (!row.endDate || row.endDate >= bounds.startDate));
+  return false;
+}
+
+function getPlacementFinanceIssues(row, period, asOf) {
+  const placement = row.placement || {};
+  const issues = [];
+  if (placement._missingPlacement) issues.push("placement details");
+  if (!placement._missingPlacement && state.placements.filter((item) => String(item.candidateId) === row.candidateId).length > 1) issues.push("multiple placements");
+  if (!row.clientId || !findById(state.clients, row.clientId)) issues.push("client");
+  if (!row.plannedStartDate) issues.push("start date");
+  if (row.engagementType === "Contractual") {
+    if (!placement.billableStartDate) issues.push("billable start");
+    if (!row.endDate) issues.push("open end date");
+    const bounds = getAnalyticsPeriodBounds(period, asOf);
+    const lastMonth = bounds.endDate < asOf ? bounds.endDate : asOf;
+    const months = getFinanceMonthsBetween(row.startDate, lastMonth);
+    if (row.billingEnabled && months.some((month) => isFinanceEntryInPeriod({ ...getFinancePeriod(`${month}-01`), recognitionDate: `${month}-01` }, period, asOf) && (!row.endDate || month <= getFinanceMonthKey(row.endDate)) && getPlacementActualWorkedDays(placement, month) === null)) issues.push("actual workdays");
+  }
+  const rate = getPlacementFinanceRate(placement, row.engagementType, row.startDate || asOf);
+  if (!rate.revenue) issues.push("revenue rate");
+  const savedCost = row.engagementType === "Contractual" ? placement.monthlyCost ?? placement.cost : placement.oneTimeCost ?? placement.cost;
+  if (savedCost == null || String(savedCost).trim() === "") issues.push("delivery cost");
+  return issues;
+}
+
 function getFinancePeriodLabel(period = "all", asOf = getFinanceTodayISO()) {
   const current = getFinancePeriod(asOf);
   if (period === "current-month") return `${getFinanceMonthLabel(getFinanceCurrentMonthKey(asOf))} (current month)`;
@@ -9172,16 +9365,20 @@ function getFinanceContractStatus(placement, engagementType, asOf = getFinanceTo
 }
 
 function getFinancePlacementScopeRows(asOf = getFinanceTodayISO()) {
-  return state.placements.filter(isPlacementLinkedToActiveCandidate).map((placement) => {
+  const placements = state.placements.filter(isPlacementLinkedToActiveCandidate);
+  const linkedCandidates = new Set(placements.map((placement) => String(placement.candidateId)));
+  const missing = state.candidates.filter((candidate) => !isCandidateDeleted(candidate) && candidate.stage === "Onboarded" && !linkedCandidates.has(String(candidate.id))).map((candidate) => ({ id: `missing:${candidate.id}`, candidateId: candidate.id, jobId: candidate.jobId || "", recruiter: candidate.recruiter || "", _missingPlacement: true }));
+  return [...placements, ...missing].map((placement) => {
     const candidate = findById(state.candidates, placement.candidateId);
     const job = findById(state.jobs, placement.jobId || candidate?.jobId);
     const engagementType = getPlacementEngagementType(placement, job, candidate);
     const client = findById(state.clients, placement.clientId || "");
+    const owner = state.users.find((user) => [user.name, user.email].some((value) => normalizePersonKey(value) === normalizePersonKey(placement.recruiter || candidate?.recruiter)));
     const billingEnabled = engagementType !== "Contractual" || isContractBillingEnabled(placement, asOf);
     return {
       placementId: String(placement.id), placement, candidateId: String(placement.candidateId || ""), candidateName: String(candidate?.name || placement.candidateId || "Unknown candidate"),
       clientId: String(placement.clientId || ""), clientName: String(client?.name || placement.clientName || "Unassigned client — action required"),
-      recruiter: String(placement.recruiter || candidate?.recruiter || "Unassigned"), jobTitle: String(job?.title || "Unassigned job"), engagementType,
+      recruiter: String(placement.recruiter || candidate?.recruiter || "Unassigned"), team: String(owner?.team || "Unassigned"), jobId: String(job?.id || placement.jobId || candidate?.jobId || ""), jobTitle: String(job?.title || "Unassigned job"), engagementType,
       contractStatus: getFinanceContractStatus(placement, engagementType, asOf), startDate: engagementType === "Contractual" ? getPlacementBillableStartDate(placement) : getPlacementFinanceStartDate(placement, engagementType), plannedStartDate: getPlacementFinanceStartDate(placement, engagementType), endDate: getPlacementFinanceEndDate(placement),
       billingEnabled, isOnboarded: candidate?.stage === "Onboarded"
     };
@@ -9421,14 +9618,24 @@ function getFinanceContext(options = {}) {
   const selectedPeriod = options.period || ui.revenue.period;
   const ignoreFilters = Boolean(options.ignoreFilters);
   const ledger = buildFinanceLedger();
-  const scopeRows = getFinancePlacementScopeRows(asOf);
+  const bounds = getAnalyticsPeriodBounds(selectedPeriod, asOf);
+  const scopeRows = getFinancePlacementScopeRows(asOf).filter((row) => row.isOnboarded).map((row) => ({ ...row, issues: getPlacementFinanceIssues(row, selectedPeriod, asOf) }));
   const matchesScope = (row) => {
-    if (ignoreFilters) return true;
-    if (ui.revenue.clientId !== "all" && row.clientId !== ui.revenue.clientId) return false;
-    if (ui.revenue.recruiter !== "all" && row.recruiter !== ui.revenue.recruiter) return false;
-    if (ui.revenue.candidateId !== "all" && row.candidateId !== ui.revenue.candidateId) return false;
-    if (ui.revenue.contractStatus !== "all" && row.contractStatus !== ui.revenue.contractStatus) return false;
-    return !ui.search || `${row.candidateName} ${row.clientName} ${row.recruiter} ${row.jobTitle}`.toLowerCase().includes(ui.search);
+    if (!ignoreFilters) {
+      if (ui.revenue.clientId !== "all" && row.clientId !== ui.revenue.clientId) return false;
+      if (ui.revenue.recruiter !== "all" && row.recruiter !== ui.revenue.recruiter) return false;
+      if (ui.revenue.team !== "all" && row.team !== ui.revenue.team) return false;
+      if (ui.revenue.candidateId !== "all" && row.candidateId !== ui.revenue.candidateId) return false;
+      if (ui.revenue.placementType !== "all" && row.engagementType !== ui.revenue.placementType) return false;
+      if (!matchesAnalyticsLifecycle(row, ui.revenue.contractStatus, ui.revenue.statusBasis, bounds)) return false;
+      if (ui.revenue.issue !== "all" && !row.issues.includes(ui.revenue.issue)) return false;
+      if (ui.search && !`${row.candidateName} ${row.clientName} ${row.recruiter} ${row.jobTitle}`.toLowerCase().includes(ui.search)) return false;
+    }
+    // Missing dates remain visible for correction; otherwise show deployments
+    // that overlap the report period, including contracts now closed.
+    if (selectedPeriod === "all" || !row.startDate) return true;
+    if (row.engagementType === "FTE") return row.startDate >= bounds.startDate && row.startDate <= bounds.endDate;
+    return row.startDate <= bounds.endDate && (!row.endDate || row.endDate >= bounds.startDate);
   };
   const scopedRows = scopeRows.filter(matchesScope);
   const placementIds = new Set(scopedRows.map((row) => row.placementId));
@@ -9456,31 +9663,17 @@ function getFinanceContext(options = {}) {
   }).sort((left, right) => right.revenue - left.revenue || left.candidateName.localeCompare(right.candidateName));
   const activeContracts = scopedRows.filter((row) => row.isOnboarded && row.engagementType === "Contractual" && row.billingEnabled && row.contractStatus === "Active");
   const forecastContracts = scopedRows.filter((row) => row.isOnboarded && row.engagementType === "Contractual" && row.billingEnabled && (row.contractStatus === "Active" || row.contractStatus === "Scheduled"));
-  const activeDeployedCandidates = scopedRows.filter((row) => row.contractStatus === "Active" || (row.engagementType === "FTE" && row.startDate && row.startDate <= asOf));
+  const activeDeployedCandidates = scopedRows.filter((row) => row.isOnboarded && (row.contractStatus === "Active" || (row.engagementType === "FTE" && row.startDate && row.startDate <= asOf)));
   const activeMrr = activeContracts.reduce((sum, row) => sum + getPlacementFinanceRate(row.placement, row.engagementType, asOf).revenue, 0);
   const runRate = getMonthlyRunRateForecast(ledger, placementIds, asOf, forecastContracts);
-  const qualityIssues = state.placements.filter(isPlacementLinkedToActiveCandidate).flatMap((placement) => {
-    const candidate = findById(state.candidates, placement.candidateId);
-    const job = findById(state.jobs, placement.jobId || candidate?.jobId);
-    const engagementType = getPlacementEngagementType(placement, job, candidate);
-    const candidateName = String(candidate?.name || placement.candidateId || "Unknown candidate");
-    const startDate = getPlacementFinanceStartDate(placement, engagementType);
-    const endDate = getPlacementFinanceEndDate(placement);
-    const rate = getPlacementFinanceRate(placement, engagementType, startDate || asOf);
-    return [
-      !placement.clientId && `${candidateName}: client`,
-      engagementType === "Contractual" && !startDate && `${candidateName}: C2C start date`,
-      engagementType === "FTE" && !startDate && `${candidateName}: FTE recognition date`,
-      !rate.revenue && `${candidateName}: revenue rate`
-    ].filter(Boolean);
-  });
+  const qualityIssues = scopedRows.flatMap((row) => row.issues.map((issue) => `${row.candidateName}: ${issue}`));
   const financialYears = [...new Set(ledger.map((entry) => entry.financialYearStart))].sort((a, b) => b - a);
   const periodOptions = { financialYears, quarters: [...new Map(ledger.map((entry) => [entry.quarterKey, entry])).values()].sort((a,b) => b.order-a.order), months: [...new Map(ledger.map((entry) => [entry.monthKey, entry])).values()].sort((a,b) => b.order-a.order) };
   const latest = quarters.at(-1) || null;
   const latestParts = String(latest?.key || "").split(":");
   const sameQuarterLastYear = latestParts.length === 3 ? quarters.find((row) => row.key === `fq:${Number(latestParts[1]) - 1}:${latestParts[2]}`) : null;
   return {
-    ledger, entries, total, months, quarters, clients, tas, placements, activeContracts, forecastContracts, activeDeployedCandidates, activeMrr, runRate, qualityIssues,
+    ledger, entries, total, months, quarters, clients, tas, placements, scopeRows, activeContracts, forecastContracts, activeDeployedCandidates, activeMrr, runRate, qualityIssues,
     periodOptions, latest, selectedPeriod, selectedPeriodLabel: getFinancePeriodLabel(selectedPeriod, asOf), asOf,
     qoqRevenue: calculateGrowth(latest?.revenue, quarters.at(-2)?.revenue), yoyRevenue: calculateGrowth(latest?.revenue, sameQuarterLastYear?.revenue)
   };
@@ -9560,7 +9753,9 @@ function renderExecutiveBusinessGrowth() {
 }
 
 function renderFinanceFilters(finance) {
-  const hasFilters = ui.revenue.period !== "current-month" || [ui.revenue.clientId, ui.revenue.recruiter, ui.revenue.candidateId, ui.revenue.contractStatus].some((value) => value !== "all");
+  const hasFilters = Boolean(ui.search) || ui.revenue.period !== "current-month" || ui.revenue.statusBasis !== "today" || [ui.revenue.clientId, ui.revenue.recruiter, ui.revenue.team, ui.revenue.candidateId, ui.revenue.placementType, ui.revenue.contractStatus, ui.revenue.issue].some((value) => value !== "all");
+  const choices = (items, selected) => [...new Set(items.filter(Boolean))].sort((a, b) => String(a).localeCompare(String(b))).map((name) => `<option value="${escapeHtml(name)}" ${selected === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
+  const chips = [finance.selectedPeriodLabel, ui.revenue.clientId !== "all" ? findById(state.clients, ui.revenue.clientId)?.name || "Selected client" : "All clients", ui.revenue.team !== "all" ? ui.revenue.team : "All teams", ui.revenue.recruiter !== "all" ? ui.revenue.recruiter : "All TAs", ui.revenue.candidateId !== "all" ? state.candidates.find((candidate) => String(candidate.id) === String(ui.revenue.candidateId))?.name || "Selected candidate" : "All candidates", ui.revenue.placementType === "all" ? "All types" : ui.revenue.placementType, ui.revenue.contractStatus === "all" ? "All statuses" : `${ui.revenue.contractStatus} · ${ui.revenue.statusBasis === "today" ? "today" : "selected period"}`, ui.revenue.issue !== "all" ? `Issue: ${ui.revenue.issue}` : "", ui.search ? `Search: ${ui.search}` : ""].filter(Boolean);
   return `
     <section class="panel finance-filter-panel">
       <div class="section-heading-row">
@@ -9568,12 +9763,18 @@ function renderFinanceFilters(finance) {
         ${hasFilters ? '<button class="tool-btn" type="button" data-action="clear-finance-filters">Clear filters</button>' : ""}
       </div>
       <div class="finance-filters">
-        <label><span>Financial period</span><select data-action="finance-period-filter"><optgroup label="Operating & comparison"><option value="current-month" ${ui.revenue.period === "current-month" ? "selected" : ""}>Current month</option><option value="previous-month" ${ui.revenue.period === "previous-month" ? "selected" : ""}>Previous month</option><option value="current-quarter" ${ui.revenue.period === "current-quarter" ? "selected" : ""}>Current quarter</option><option value="previous-quarter" ${ui.revenue.period === "previous-quarter" ? "selected" : ""}>Previous quarter</option><option value="fytd" ${ui.revenue.period === "fytd" ? "selected" : ""}>Financial year to date</option></optgroup><option value="all">All financial history</option><optgroup label="Financial year · Apr–Mar (Q4 Jan–Mar)">${finance.periodOptions.financialYears.map((year) => `<option value="fy:${year}" ${ui.revenue.period === `fy:${year}` ? "selected" : ""}>FY ${year}–${String(year + 1).slice(-2)}</option>`).join("")}</optgroup><optgroup label="Quarter">${finance.periodOptions.quarters.map((entry) => `<option value="${entry.quarterKey}" ${ui.revenue.period === entry.quarterKey ? "selected" : ""}>${escapeHtml(entry.quarterLabel)}</option>`).join("")}</optgroup><optgroup label="Month">${finance.periodOptions.months.map((entry) => `<option value="fm:${entry.monthKey}" ${ui.revenue.period === `fm:${entry.monthKey}` ? "selected" : ""}>${escapeHtml(entry.monthLabel)}</option>`).join("")}</optgroup></select></label>
+        <label><span>Financial period</span><select data-action="finance-period-filter"><optgroup label="Operating & comparison"><option value="current-month" ${ui.revenue.period === "current-month" ? "selected" : ""}>Current month</option><option value="previous-month" ${ui.revenue.period === "previous-month" ? "selected" : ""}>Previous month</option><option value="current-quarter" ${ui.revenue.period === "current-quarter" ? "selected" : ""}>Current quarter</option><option value="previous-quarter" ${ui.revenue.period === "previous-quarter" ? "selected" : ""}>Previous quarter</option><option value="fytd" ${ui.revenue.period === "fytd" ? "selected" : ""}>Financial year to date</option></optgroup><option value="all" ${ui.revenue.period === "all" ? "selected" : ""}>All financial history</option><optgroup label="Financial year · Apr–Mar (Q4 Jan–Mar)">${finance.periodOptions.financialYears.map((year) => `<option value="fy:${year}" ${ui.revenue.period === `fy:${year}` ? "selected" : ""}>FY ${year}–${String(year + 1).slice(-2)}</option>`).join("")}</optgroup><optgroup label="Quarter">${finance.periodOptions.quarters.map((entry) => `<option value="${entry.quarterKey}" ${ui.revenue.period === entry.quarterKey ? "selected" : ""}>${escapeHtml(entry.quarterLabel)}</option>`).join("")}</optgroup><optgroup label="Month">${finance.periodOptions.months.map((entry) => `<option value="fm:${entry.monthKey}" ${ui.revenue.period === `fm:${entry.monthKey}` ? "selected" : ""}>${escapeHtml(entry.monthLabel)}</option>`).join("")}</optgroup></select></label>
         <label><span>Client</span><select data-action="finance-client-filter"><option value="all">All clients</option>${state.clients.map((client) => `<option value="${escapeHtml(client.id)}" ${ui.revenue.clientId === client.id ? "selected" : ""}>${escapeHtml(client.name)}</option>`).join("")}</select></label>
-        <label><span>TA owner</span><select data-action="finance-recruiter-filter"><option value="all">All TAs</option>${[...new Set(finance.ledger.map((entry) => entry.recruiter))].sort().map((name) => `<option value="${escapeHtml(name)}" ${ui.revenue.recruiter === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>
-        <label><span>Candidate</span><select data-action="finance-candidate-filter"><option value="all">All deployed candidates</option>${[...new Map(finance.ledger.map((entry) => [entry.candidateId, entry])).values()].map((entry) => `<option value="${escapeHtml(entry.candidateId)}" ${ui.revenue.candidateId === entry.candidateId ? "selected" : ""}>${escapeHtml(entry.candidateName)}</option>`).join("")}</select></label>
-        <label><span>Lifecycle</span><select data-action="finance-contract-status-filter"><option value="all">All placement types</option><option value="Scheduled" ${ui.revenue.contractStatus === "Scheduled" ? "selected" : ""}>Scheduled C2C</option><option value="Active" ${ui.revenue.contractStatus === "Active" ? "selected" : ""}>Active C2C</option><option value="Closed" ${ui.revenue.contractStatus === "Closed" ? "selected" : ""}>Closed C2C</option><option value="FTE" ${ui.revenue.contractStatus === "FTE" ? "selected" : ""}>FTE one-time</option></select></label>
+        <label><span>Team</span><select data-finance-filter="team"><option value="all">All teams</option>${choices(finance.scopeRows.map((row) => row.team), ui.revenue.team)}</select></label>
+        <label><span>TA owner</span><select data-action="finance-recruiter-filter"><option value="all">All TAs</option>${choices(finance.scopeRows.map((row) => row.recruiter), ui.revenue.recruiter)}</select></label>
+        <label><span>Candidate</span><select data-action="finance-candidate-filter"><option value="all">All deployed candidates</option>${[...new Map(finance.scopeRows.map((row) => [row.candidateId, row])).values()].sort((a,b) => a.candidateName.localeCompare(b.candidateName)).map((row) => `<option value="${escapeHtml(row.candidateId)}" ${ui.revenue.candidateId === row.candidateId ? "selected" : ""}>${escapeHtml(row.candidateName)}</option>`).join("")}</select></label>
+        <label><span>Placement type</span><select data-finance-filter="placementType"><option value="all">All types</option><option value="Contractual" ${ui.revenue.placementType === "Contractual" ? "selected" : ""}>C2C / C2H</option><option value="FTE" ${ui.revenue.placementType === "FTE" ? "selected" : ""}>FTE</option></select></label>
+        <label><span>Contract status</span><select data-action="finance-contract-status-filter"><option value="all">All statuses</option><option value="Scheduled" ${ui.revenue.contractStatus === "Scheduled" ? "selected" : ""}>Scheduled / not started</option><option value="Active" ${ui.revenue.contractStatus === "Active" ? "selected" : ""}>Active</option><option value="Closed" ${ui.revenue.contractStatus === "Closed" ? "selected" : ""}>Closed</option></select></label>
+        <label><span>Status basis</span><select data-finance-filter="statusBasis"><option value="today" ${ui.revenue.statusBasis === "today" ? "selected" : ""}>Status today</option><option value="period" ${ui.revenue.statusBasis === "period" ? "selected" : ""}>During selected period</option></select></label>
+        <label><span>Data issue</span><select data-finance-filter="issue"><option value="all">All records</option>${choices(["placement details", "multiple placements", "client", "start date", "billable start", "open end date", "revenue rate", "delivery cost", "actual workdays"], ui.revenue.issue)}</select></label>
       </div>
+      <div class="analytics-filter-chips" aria-label="Selected finance filters">${chips.map((chip) => `<span>${escapeHtml(chip)}</span>`).join("")}</div>
+      <p class="panel-subtitle">Status filters apply to C2C/C2H only. For selected-period status, Active means any overlap, Closed means ended during the period, and Scheduled means not started by period end. A contract can be active and close in the same period. Open end dates are flagged for review, not assumed incorrect.</p>
     </section>
   `;
 }
@@ -9582,46 +9783,76 @@ function renderFinanceIntelligence(finance) {
   const monthsNewestFirst = [...finance.months].reverse();
   const quartersNewestFirst = [...finance.quarters].reverse();
   return `
-    ${finance.qualityIssues.length ? `<section class="finance-data-warning"><strong>Finance coverage needs attention</strong><span>${finance.qualityIssues.length} required value${finance.qualityIssues.length === 1 ? " is" : "s are"} missing: ${escapeHtml(finance.qualityIssues.slice(0, 6).join(" · "))}${finance.qualityIssues.length > 6 ? " …" : ""}</span></section>` : ""}
     <section class="panel executive-growth-panel finance-intelligence-panel">
       <div class="section-heading-row"><div><p class="panel-kicker">CEO & Managing Director only</p><h2 class="panel-title">Executive Business Growth</h2><p class="panel-subtitle">${escapeHtml(finance.selectedPeriodLabel)} recognised figures, as of ${escapeHtml(finance.asOf)}. C2C revenue stops after closure; FTE is recognised once. Historical periods are shown newest first.</p></div><span class="executive-access-badge">Executive finance</span></div>
       <div class="metrics-grid executive-growth-metrics">
         ${metricCard(`${finance.selectedPeriodLabel} Revenue`, formatCurrency(finance.total.revenue))}
+        ${metricCard(`${finance.selectedPeriodLabel} Cost`, formatCurrency(finance.total.cost))}
         ${metricCard(`${finance.selectedPeriodLabel} Margin`, formatCurrency(finance.total.margin))}
-        ${metricCard("Active C2C MRR", formatCurrency(finance.activeMrr))}
-        ${metricCard("Active Contracts", finance.activeContracts.length)}
-        ${metricCard("Active Deployed Candidates", finance.activeDeployedCandidates.length)}
+        ${metricCard("Active C2C MRR today", formatCurrency(finance.activeMrr))}
+        ${metricCard("Active Contracts today", finance.activeContracts.length)}
+        ${metricCard("Active C2C candidates today", new Set(finance.activeContracts.map((row) => row.candidateId)).size)}
+        ${metricCard("FTE deployments in scope", finance.placements.filter((row) => row.engagementType === "FTE" && row.months > 0).length)}
         ${metricCard("Recognised Deployments", finance.placements.filter((row) => row.months > 0).length)}
       </div>
       <div class="graph-grid executive-growth-charts">
         ${horizontalChart("Monthly Revenue", "Recognised revenue by month · newest first", monthsNewestFirst.map((row) => ({ label: row.label, value: row.revenue, meta: `${row.projects} deployment${row.projects === 1 ? "" : "s"}` })), formatCurrency)}
+        ${horizontalChart("Monthly Margin", "Recognised margin by month · newest first", monthsNewestFirst.map((row) => ({ label: row.label, value: row.margin, meta: `${formatPercent(row.marginPercent)} margin` })), formatCurrency)}
         ${horizontalChart("Quarterly Revenue", "Recognised revenue by financial quarter · newest first", quartersNewestFirst.map((row) => ({ label: row.label, value: row.revenue, meta: `${formatPercent(row.marginPercent)} margin` })), formatCurrency)}
         ${horizontalChart("Quarterly Margin", "Gross margin by financial quarter · newest first", quartersNewestFirst.map((row) => ({ label: row.label, value: row.margin, meta: formatCurrency(row.margin) })), formatCurrency)}
         ${horizontalChart("TA Revenue Contribution", "Recognised revenue attributed to each TA", finance.tas.map((row) => ({ label: row.label, value: row.revenue, meta: `${row.projects} deployment${row.projects === 1 ? "" : "s"} · ${formatPercent(row.marginPercent)} margin` })), formatCurrency)}
         ${horizontalChart("Client Revenue Contribution", "Contribution in the selected financial period", finance.clients.map((row) => ({ label: row.label, value: row.revenue, meta: `${formatPercent(row.revenueShare)} share · ${row.candidates} candidate${row.candidates === 1 ? "" : "s"}` })), formatCurrency)}
+        ${horizontalChart("Contract lifecycle", "Current status of contracts in this filtered report", ["Active", "Scheduled", "Closed"].map((status) => ({ label: status, value: finance.placements.filter((row) => row.engagementType === "Contractual" && row.contractStatus === status).length, meta: "contracts" })))}
       </div>
-      <div class="table-wrap executive-client-table"><table><thead><tr><th>Client</th><th>Deployments</th><th>Candidates</th><th>Revenue</th><th>Cost</th><th>Margin</th><th>Share</th></tr></thead><tbody>${finance.clients.length ? finance.clients.map((row) => `<tr><td><strong>${escapeHtml(row.label)}</strong></td><td>${row.projects}</td><td>${row.candidates}</td><td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.cost)}</td><td>${formatCurrency(row.margin)}<br /><span class="muted-cell">${formatPercent(row.marginPercent)} margin</span></td><td>${formatPercent(row.revenueShare)}</td></tr>`).join("") : '<tr><td colspan="7" class="empty">No client contribution data matches these filters.</td></tr>'}</tbody></table></div>
+      <div class="table-wrap executive-client-table"><table><thead><tr><th>Client</th><th>Deployments</th><th>Candidates</th><th>Revenue</th><th>Cost</th><th>Margin</th><th>Share</th></tr></thead><tbody>${finance.clients.length ? finance.clients.map((row) => `<tr><td><details><summary>${escapeHtml(row.label)}</summary><ul>${finance.placements.filter((placement) => placement.clientId === row.key && placement.months > 0).map((placement) => `<li>${escapeHtml(placement.candidateName)} · ${formatCurrency(placement.revenue)} recognised</li>`).join("")}</ul></details></td><td>${row.projects}</td><td>${row.candidates}</td><td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.cost)}</td><td>${formatCurrency(row.margin)}<br /><span class="muted-cell">${formatPercent(row.marginPercent)} margin</span></td><td>${formatPercent(row.revenueShare)}</td></tr>`).join("") : '<tr><td colspan="7" class="empty">No client contribution data matches these filters.</td></tr>'}</tbody></table></div>
     </section>
-    <section class="panel finance-placement-ledger"><div class="section-heading-row"><div><h2 class="panel-title">Candidate & Contract Ledger</h2><p class="panel-subtitle">Selected-period revenue reconciles to the charts; lifetime recognised revenue remains visible for traceability.</p></div></div><div class="table-wrap"><table><thead><tr><th>Candidate</th><th>Client</th><th>TA</th><th>Type / Lifecycle</th><th>Start → End</th><th>Selected Revenue</th><th>Cost</th><th>Margin</th><th>Lifetime Revenue</th></tr></thead><tbody>${finance.placements.length ? finance.placements.map((row) => { const margin = row.revenue - row.cost; const timeline = row.engagementType === "Contractual" ? `${row.startDate || "Start missing"} → ${row.endDate || "Active"}` : row.startDate || "Recognition date missing"; return `<tr><td><strong>${escapeHtml(row.candidateName)}</strong><br /><span class="muted-cell">${row.months} recognised month${row.months === 1 ? "" : "s"}</span></td><td>${escapeHtml(row.clientName)}</td><td>${escapeHtml(row.recruiter)}</td><td><span class="badge ${row.engagementType === "Contractual" ? "yellow" : "green"}">${escapeHtml(row.engagementType)}</span><br /><span class="muted-cell">${escapeHtml(row.contractStatus)}</span></td><td>${escapeHtml(timeline)}</td><td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.cost)}</td><td>${formatCurrency(margin)}<br /><span class="muted-cell">${formatPercent(row.revenue ? (margin / row.revenue) * 100 : 0)} margin</span></td><td>${formatCurrency(row.lifetimeRevenue)}</td></tr>`; }).join("") : '<tr><td colspan="9" class="empty">No recognised revenue matches the selected filters.</td></tr>'}</tbody></table></div></section>
   `;
 }
 
+function renderFinanceLedger(finance) {
+  return `<section class="panel finance-placement-ledger"><div class="section-heading-row"><div><h2 class="panel-title">Candidate & Contract Ledger</h2><p class="panel-subtitle">${escapeHtml(finance.selectedPeriodLabel)} recognised amounts reconcile to the overview. Lifecycle is status today; expand a candidate for monthly detail.</p></div></div><div class="table-wrap"><table><thead><tr><th>Candidate</th><th>Client</th><th>TA</th><th>Type / Lifecycle</th><th>Start → End</th><th>Selected Revenue</th><th>Cost</th><th>Margin</th><th>Lifetime Revenue</th></tr></thead><tbody>${finance.placements.length ? finance.placements.map((row) => { const margin = row.revenue - row.cost; const timeline = row.engagementType === "Contractual" ? `${row.startDate || "Start missing"} → ${row.endDate || "Open-ended"}` : row.startDate || "Recognition date missing"; const details = finance.entries.filter((entry) => entry.placementId === row.placementId).sort((a,b) => b.monthKey.localeCompare(a.monthKey)).map((entry) => `<li>${escapeHtml(entry.monthLabel)} · ${formatCurrency(entry.revenue)} revenue · ${formatCurrency(entry.cost)} cost${entry.engagementType === "Contractual" ? ` · ${entry.actualWorkedDays} worked days${entry.isManual ? " saved" : " provisional"}` : " · one-time"}</li>`).join(""); return `<tr><td><details><summary>${escapeHtml(row.candidateName)}</summary><ul>${details || "<li>No recognised amounts in this period.</li>"}</ul></details><span class="muted-cell">${row.months} recognised month${row.months === 1 ? "" : "s"}</span></td><td>${escapeHtml(row.clientName)}</td><td>${escapeHtml(row.recruiter)}</td><td><span class="badge ${row.engagementType === "Contractual" ? "yellow" : "green"}">${escapeHtml(row.engagementType)}</span><br /><span class="muted-cell">${escapeHtml(row.contractStatus)}</span></td><td>${escapeHtml(timeline)}</td><td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.cost)}</td><td>${formatCurrency(margin)}<br /><span class="muted-cell">${formatPercent(row.revenue ? (margin / row.revenue) * 100 : 0)} margin</span></td><td>${formatCurrency(row.lifetimeRevenue)}</td></tr>`; }).join("") : '<tr><td colspan="9" class="empty">No deployments match the selected filters.</td></tr>'}</tbody></table></div></section>`;
+}
+
+function getFinanceComparisonPeriods(period, asOf = getFinanceTodayISO()) {
+  const bounds = getAnalyticsPeriodBounds(period, asOf);
+  const endDate = bounds.endDate < asOf ? bounds.endDate : asOf;
+  const atEnd = getFinancePeriod(endDate);
+  const monthKey = getFinanceMonthBounds(atEnd.monthKey).endDate <= endDate ? atEnd.monthKey : getPreviousFinanceMonthKey(endDate);
+  const quarterMonths = getFinanceQuarterMonthKeys(atEnd.quarterKey);
+  const quarterKey = getFinanceMonthBounds(quarterMonths[2]).endDate <= endDate ? atEnd.quarterKey : getPreviousFinanceQuarterKey(endDate);
+  const [, financialYear, quarter] = quarterKey.split(":");
+  const quarterStart = getFinanceQuarterMonthKeys(quarterKey)[0];
+  return { monthKey, previousMonthKey: getFinanceMonthKeyOffset(monthKey, -1), quarterKey, previousQuarterKey: getPreviousFinanceQuarterKey(`${quarterStart}-01`), previousYearQuarterKey: `fq:${Number(financialYear) - 1}:${quarter}` };
+}
+
 function renderFinancePeriodComparison() {
-  const currentMonth = getFinanceContext({ period: "current-month" });
-  const previousMonth = getFinanceContext({ period: "previous-month" });
-  const currentQuarter = getFinanceContext({ period: "current-quarter" });
-  const previousQuarter = getFinanceContext({ period: "previous-quarter" });
+  const periods = getFinanceComparisonPeriods(ui.revenue.period);
+  const currentMonth = getFinanceContext({ period: `fm:${periods.monthKey}` });
+  const previousMonth = getFinanceContext({ period: `fm:${periods.previousMonthKey}` });
+  const currentQuarter = getFinanceContext({ period: periods.quarterKey });
+  const previousQuarter = getFinanceContext({ period: periods.previousQuarterKey });
+  const yearBefore = getFinanceContext({ period: periods.previousYearQuarterKey });
+  const growth = (current, prior, field) => formatGrowth(current.entries.length && prior.entries.length ? calculateGrowth(current.total[field], prior.total[field]) : null);
+  const monthLabel = `${getFinanceMonthLabel(periods.monthKey)} vs ${getFinanceMonthLabel(periods.previousMonthKey)}`;
+  const quarterLabel = `${getFinancePeriodLabel(periods.quarterKey)} vs ${getFinancePeriodLabel(periods.previousQuarterKey)}`;
+  const yearLabel = `${getFinancePeriodLabel(periods.quarterKey)} vs ${getFinancePeriodLabel(periods.previousYearQuarterKey)}`;
 
   return `
     <section class="panel finance-metrics-panel">
-      <div class="section-heading-row"><div><h2 class="panel-title">Period comparison</h2><p class="panel-subtitle">Recognised revenue and margin by completed calendar period. The selected client, TA, candidate, and lifecycle filters apply here.</p></div></div>
+      <div class="section-heading-row"><div><h2 class="panel-title">Period comparison</h2><p class="panel-subtitle">Growth uses the latest completed month and quarter at or before the selected period ends. Each comparison covers matching full periods; other selected filters apply. Missing workdays may make figures provisional.</p></div></div>
       <div class="metrics-grid">
-        ${metricCard("Current Month Margin", formatCurrency(currentMonth.total.margin))}
-        ${metricCard("Previous Month Margin", formatCurrency(previousMonth.total.margin))}
-        ${metricCard("Current Quarter Margin", formatCurrency(currentQuarter.total.margin))}
-        ${metricCard("Previous Quarter Margin", formatCurrency(previousQuarter.total.margin))}
-        ${metricCard("Current Quarter Revenue", formatCurrency(currentQuarter.total.revenue))}
-        ${metricCard("Previous Quarter Revenue", formatCurrency(previousQuarter.total.revenue))}
+        ${metricCard(`Latest completed Month Margin · ${getFinanceMonthLabel(periods.monthKey)}`, formatCurrency(currentMonth.total.margin))}
+        ${metricCard(`Previous Month Margin · ${getFinanceMonthLabel(periods.previousMonthKey)}`, formatCurrency(previousMonth.total.margin))}
+        ${metricCard(`Latest completed Quarter Revenue · ${getFinancePeriodLabel(periods.quarterKey)}`, formatCurrency(currentQuarter.total.revenue))}
+        ${metricCard(`Previous Quarter Revenue · ${getFinancePeriodLabel(periods.previousQuarterKey)}`, formatCurrency(previousQuarter.total.revenue))}
+        ${metricCard(`Latest completed Quarter Margin · ${getFinancePeriodLabel(periods.quarterKey)}`, formatCurrency(currentQuarter.total.margin))}
+        ${metricCard(`Previous Quarter Margin · ${getFinancePeriodLabel(periods.previousQuarterKey)}`, formatCurrency(previousQuarter.total.margin))}
+        ${metricCard(`Revenue MoM · ${monthLabel}`, growth(currentMonth, previousMonth, "revenue"))}
+        ${metricCard(`Margin MoM · ${monthLabel}`, growth(currentMonth, previousMonth, "margin"))}
+        ${metricCard(`Revenue QoQ · ${quarterLabel}`, growth(currentQuarter, previousQuarter, "revenue"))}
+        ${metricCard(`Margin QoQ · ${quarterLabel}`, growth(currentQuarter, previousQuarter, "margin"))}
+        ${metricCard(`Revenue YoY · ${yearLabel}`, growth(currentQuarter, yearBefore, "revenue"))}
+        ${metricCard(`Margin YoY · ${yearLabel}`, growth(currentQuarter, yearBefore, "margin"))}
       </div>
     </section>
   `;
@@ -9652,7 +9883,7 @@ function renderProjectedPeriodClose(finance) {
   const currentQuarter = forecast.quarterRows.find((row) => row.key === currentPeriod?.quarterKey) || { revenue: 0, cost: 0, margin: 0 };
   return `
     <section class="panel finance-metrics-panel finance-period-close-panel">
-      <div class="section-heading-row"><div><p class="panel-kicker">Primary forecast</p><h2 class="panel-title">Projected Period Close</h2><p class="panel-subtitle">End-of-period totals at the current C2C billable-day pace, rather than only revenue recognised so far. For a contract that begins mid-month, calculations start on its saved project start date. The filters above apply to every total.</p></div></div>
+      <div class="section-heading-row"><div><p class="panel-kicker">Primary forecast</p><h2 class="panel-title">Projected Period Close</h2><p class="panel-subtitle">Current month, quarter and FY totals at the current C2C billable-day pace. For a contract that begins mid-month, calculations start on its saved project start date. Non-period filters apply; the period filter does not limit this forecast.</p></div></div>
       <div class="metrics-grid">
         ${metricCard("Month-End Forecast Revenue", formatCurrency(finance.runRate.revenue))}
         ${metricCard("Month-End Forecast Cost", formatCurrency(finance.runRate.cost))}
@@ -9685,7 +9916,7 @@ function renderFinancialYearForecast(finance) {
         ${metricCard(`${forecast.financialYearLabel} Expected Margin`, formatCurrency(forecast.expected.margin))}
       </div>
       <div class="forecast-summary-line"><span>FY actual to date: <strong>${formatCurrency(forecast.actual.revenue)}</strong> revenue · <strong>${formatCurrency(forecast.actual.cost)}</strong> cost · <strong>${formatCurrency(forecast.actual.margin)}</strong> margin</span><span>Remaining at run rate: <strong>${formatCurrency(forecast.remaining.revenue)}</strong> revenue · <strong>${formatCurrency(forecast.remaining.cost)}</strong> cost · <strong>${formatCurrency(forecast.remaining.margin)}</strong> margin</span><span>${forecast.contractsEndingInFy} contract${forecast.contractsEndingInFy === 1 ? "" : "s"} end${forecast.contractsEndingInFy === 1 ? "s" : ""} before year end</span></div>
-      <div class="table-wrap"><table><thead><tr><th>Financial quarter</th><th>Actual to date</th><th>Run-rate forecast</th><th>Expected revenue</th><th>Expected cost</th><th>Expected margin</th><th>C2C contracts forecast</th></tr></thead><tbody>${forecast.quarterRows.map((row) => `<tr><td><strong>${escapeHtml(row.label)}</strong></td><td>${formatCurrency(row.actualRevenue)}</td><td>${formatCurrency(row.runRateRevenue)}</td><td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.cost)}</td><td>${formatCurrency(row.margin)}</td><td>${row.activeContracts}</td></tr>`).join("") || '<tr><td colspan="7" class="empty">No remaining months in this financial year.</td></tr>'}</tbody></table></div>
+      <div class="table-wrap"><table><thead><tr><th>Financial quarter</th><th>Actual to date</th><th>Run-rate forecast</th><th>Expected revenue</th><th>Expected cost</th><th>Expected margin</th><th>C2C contracts forecast</th></tr></thead><tbody>${forecast.quarterRows.map((row) => `<tr><td><strong>${escapeHtml(row.label)}</strong></td><td>${formatCurrency(row.actualRevenue)}</td><td>${formatCurrency(row.runRateRevenue)}</td><td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.cost)}</td><td>${formatCurrency(row.margin)}</td><td>${row.activeContracts}</td></tr>`).join("") || '<tr><td colspan="7" class="empty">No future forecast entries match these filters for this financial year.</td></tr>'}</tbody></table></div>
     </section>
   `;
 }
@@ -9706,13 +9937,18 @@ function renderContractWorkdaysPanel(finance) {
       <div class="table-wrap"><table><thead><tr><th>Candidate</th><th>Client</th><th>Period</th><th>Eligible Weekdays</th><th>Actual Worked Days</th><th>Revenue / Cost</th><th>Status</th><th>Action</th></tr></thead><tbody>
         ${rows.length ? rows.map((entry) => {
           const editable = canCurrentUserAccessExecutiveFinance();
-          const draft = getFinanceWorkdayDraftValue(entry.candidateId, entry.monthKey, String(entry.actualWorkedDays));
+          const draft = getFinanceWorkdayDraftValue(entry.placementId, entry.monthKey, String(entry.actualWorkedDays));
           const status = entry.isManual ? "Final · saved" : "Provisional · default weekdays";
-          return `<tr><td><strong>${escapeHtml(entry.candidateName)}</strong><br /><span class="muted-cell">${escapeHtml(entry.recruiter)}</span></td><td>${escapeHtml(entry.clientName)}</td><td>${escapeHtml(entry.monthLabel)}</td><td>${entry.eligibleWorkingDays} of ${entry.standardWorkingDays}</td><td><input class="tracker-input" type="number" min="0" max="${entry.eligibleWorkingDays}" step="1" data-finance-workdays data-candidate-id="${escapeHtml(entry.candidateId)}" data-month-key="${escapeHtml(entry.monthKey)}" value="${escapeHtml(String(draft))}" ${editable ? "" : "disabled"} /></td><td>${formatCurrency(entry.revenue)}<br /><span class="muted-cell">Cost ${formatCurrency(entry.cost)}</span></td><td><span class="muted-cell">${status}</span></td><td><button class="tool-btn" type="button" data-action="save-contract-workdays" data-candidate-id="${escapeHtml(entry.candidateId)}" data-month-key="${escapeHtml(entry.monthKey)}" ${editable ? "" : "disabled"}>Save days</button></td></tr>`;
+          return `<tr><td><strong>${escapeHtml(entry.candidateName)}</strong><br /><span class="muted-cell">${escapeHtml(entry.recruiter)}</span></td><td>${escapeHtml(entry.clientName)}</td><td>${escapeHtml(entry.monthLabel)}</td><td>${entry.eligibleWorkingDays} of ${entry.standardWorkingDays}</td><td><input class="tracker-input" type="number" min="0" max="${entry.eligibleWorkingDays}" step="1" data-finance-workdays data-candidate-id="${escapeHtml(entry.candidateId)}" data-placement-id="${escapeHtml(entry.placementId)}" data-month-key="${escapeHtml(entry.monthKey)}" value="${escapeHtml(String(draft))}" ${editable ? "" : "disabled"} /></td><td>${formatCurrency(entry.revenue)}<br /><span class="muted-cell">Cost ${formatCurrency(entry.cost)}</span></td><td><span class="muted-cell">${status}</span></td><td><button class="tool-btn" type="button" data-action="save-contract-workdays" data-candidate-id="${escapeHtml(entry.candidateId)}" data-placement-id="${escapeHtml(entry.placementId)}" data-month-key="${escapeHtml(entry.monthKey)}" ${editable ? "" : "disabled"}>Save days</button></td></tr>`;
         }).join("") : '<tr><td colspan="8" class="empty">No contractual revenue matches the selected period. Choose a month, quarter, or financial year to record C2C workdays.</td></tr>'}
       </tbody></table></div>
     </section>
   `;
+}
+
+function renderFinanceDataQuality(finance) {
+  const rows = finance.placements.filter((row) => row.issues.length);
+  return `<section class="panel"><div class="section-heading-row"><div><p class="panel-kicker">Data quality</p><h2 class="panel-title">Finance coverage</h2><p class="panel-subtitle">${escapeHtml(finance.selectedPeriodLabel)} · ${rows.length} deployment${rows.length === 1 ? "" : "s"} with items to review. Open-ended contracts may be valid; workdays are provisional until saved. Legacy billable dates may be inferred from project start.</p></div></div><div class="table-wrap"><table><thead><tr><th>Candidate</th><th>Client</th><th>TA</th><th>Status today</th><th>Items to review</th></tr></thead><tbody>${rows.length ? rows.map((row) => `<tr><td>${escapeHtml(row.candidateName)}</td><td>${escapeHtml(row.clientName)}</td><td>${escapeHtml(row.recruiter)}</td><td>${escapeHtml(row.contractStatus)}</td><td>${escapeHtml(row.issues.join(" · "))}</td></tr>`).join("") : '<tr><td colspan="5" class="empty">No items to review in this scope.</td></tr>'}</tbody></table></div><p class="panel-subtitle">Open the Contract ledger to edit finance details or save actual workdays.</p></section>`;
 }
 
 function renderRevenueSection() {
@@ -9720,24 +9956,20 @@ function renderRevenueSection() {
     return `<section class="panel"><h2 class="panel-title">Executive finance access required</h2><p class="panel-subtitle">Business growth, revenue, margin, and project performance are available only to the CEO and Managing Director.</p></section>`;
   }
   const finance = getFinanceContext();
+  const forecastFinance = getFinanceContext({ period: "all" });
+  const views = [["overview", "Overview"], ["forecast", "Forecast"], ["ledger", "Contract ledger"], ["quality", "Data quality"]];
+  const content = ui.revenue.view === "forecast"
+    ? `<section class="panel"><p class="panel-subtitle">Forecasts cover the current month, current financial quarter and current financial year, regardless of the financial-period filter. Client, TA, team, candidate, type, status and issue filters apply; status during period is evaluated across financial history for this forecast.</p></section>${renderProjectedPeriodClose(forecastFinance)}${renderMonthlyRunRateProjection(forecastFinance)}${renderFinancialYearForecast(forecastFinance)}`
+    : ui.revenue.view === "ledger"
+      ? `${renderFinanceLedger(finance)}${renderOnboardedRevenueTracker(finance)}${renderContractWorkdaysPanel(finance)}`
+      : ui.revenue.view === "quality"
+        ? renderFinanceDataQuality(finance)
+        : `${renderFinanceIntelligence(finance)}${renderFinancePeriodComparison()}`;
 
   return `
     ${renderFinanceFilters(finance)}
-
-    ${renderProjectedPeriodClose(finance)}
-
-    ${renderMonthlyRunRateProjection(finance)}
-
-    ${renderFinancialYearForecast(finance)}
-
-    ${renderOnboardedRevenueTracker()}
-
-    ${renderContractWorkdaysPanel(finance)}
-
-    ${renderFinancePeriodComparison()}
-
-    ${renderFinanceIntelligence(finance)}
-
+    <nav class="analytics-view-tabs" aria-label="Revenue views">${views.map(([key, label]) => `<button type="button" class="tool-btn ${ui.revenue.view === key ? "is-active" : ""}" data-action="finance-view" data-view="${key}" aria-pressed="${ui.revenue.view === key}">${label}${key === "quality" && finance.qualityIssues.length ? ` (${finance.qualityIssues.length})` : ""}</button>`).join("")}</nav>
+    ${content}
   `;
 }
 
@@ -14541,7 +14773,7 @@ function normalizeCandidates(items) {
         communicationRating: tracking.communicationRating,
         overallRating: tracking.overallRating,
         ratingNotes: tracking.ratingNotes,
-        createdAt: String(item.createdAt || todayISO()),
+        createdAt: String(item.createdAt || ""),
         currentRole: currentRoleRaw || inferCurrentRoleFromText(`${profileSummary} ${skills.join(" ")}`),
         profileSummary,
         keywords: derivedKeywords,
@@ -14637,7 +14869,7 @@ function normalizeInterviews(items) {
       candidateId: String(item.candidateId || ""),
       jobId: String(item.jobId || ""),
       round: String(item.round || "L1"),
-      scheduledAt: String(item.scheduledAt || todayISO()),
+      scheduledAt: String(item.scheduledAt || ""),
       status: String(item.status || "Scheduled")
     }));
 }
@@ -14655,6 +14887,8 @@ function normalizePlacements(items) {
       recruiter: String(item.recruiter || "Unassigned"),
       engagementType: String(item.engagementType || ""),
       projectStartDate: String(item.projectStartDate || item.startDate || ""),
+      billableStartDate: String(item.billableStartDate || ""),
+      billingStatus: String(item.billingStatus || ""),
       projectEndDate: String(item.projectEndDate || item.endDate || ""),
       recognitionDate: String(item.recognitionDate || item.date || ""),
       closureDate: String(item.closureDate || item.projectEndDate || item.endDate || ""),
@@ -14663,13 +14897,14 @@ function normalizePlacements(items) {
       oneTimeRevenue: item.oneTimeRevenue == null || item.oneTimeRevenue === "" ? Number(item.revenue || 0) : normalizeMoneyValue(item.oneTimeRevenue),
       oneTimeCost: item.oneTimeCost == null || item.oneTimeCost === "" ? normalizeMoneyValue(item.cost) : normalizeMoneyValue(item.oneTimeCost),
       rateHistory: Array.isArray(item.rateHistory) ? item.rateHistory.filter((entry) => entry && typeof entry === "object").map((entry) => ({ effectiveDate: String(entry.effectiveDate || ""), revenue: normalizeMoneyValue(entry.revenue), cost: normalizeMoneyValue(entry.cost), changedAt: String(entry.changedAt || ""), changedBy: String(entry.changedBy || "") })) : [],
+      actualWorkedDaysByMonth: Array.isArray(item.actualWorkedDaysByMonth) ? item.actualWorkedDaysByMonth.filter((entry) => entry && /^\d{4}-\d{2}$/.test(String(entry.monthKey || "")) && Number.isInteger(Number(entry.workedDays)) && Number(entry.workedDays) >= 0).map((entry) => ({ monthKey: String(entry.monthKey), workedDays: Number(entry.workedDays), savedAt: String(entry.savedAt || ""), savedBy: String(entry.savedBy || "") })) : [],
       revenue: Number(item.revenue || 0),
       cost: normalizeMoneyValue(item.cost),
       margin:
         item.margin == null || item.margin === ""
           ? Number(item.revenue || 0) - normalizeMoneyValue(item.cost)
           : Number(item.margin || 0),
-      date: String(item.date || todayISO())
+      date: String(item.date || "")
     }));
 }
 
