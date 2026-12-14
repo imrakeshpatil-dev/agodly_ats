@@ -839,6 +839,14 @@ function onSectionClick(event) {
     return;
   }
 
+  if (action === "open-all-onboarded-finance") {
+    ui.revenue = { period: "all", clientId: "all", recruiter: "all", team: "all", candidateId: "all", placementType: "all", contractStatus: "all", statusBasis: "today", issue: "all", view: "ledger" };
+    ui.search = "";
+    if (el.searchInput) el.searchInput.value = "";
+    renderSection();
+    return;
+  }
+
   if (action === "clear-performance-filters") {
     ui.performance = { period: "current-month", team: "all", recruiter: "all", clientId: "all", jobId: "all", stage: "all" };
     ui.search = "";
@@ -9968,6 +9976,7 @@ function renderRevenueSection() {
 
   return `
     ${renderFinanceFilters(finance)}
+    <div class="section-heading-row"><p class="panel-subtitle">Looking for a candidate’s individual finance details? Open the contract ledger. The current period and other filters can hide records.</p><button type="button" class="tool-btn" data-action="open-all-onboarded-finance">View all onboarded records</button></div>
     <nav class="analytics-view-tabs" aria-label="Revenue views">${views.map(([key, label]) => `<button type="button" class="tool-btn ${ui.revenue.view === key ? "is-active" : ""}" data-action="finance-view" data-view="${key}" aria-pressed="${ui.revenue.view === key}">${label}${key === "quality" && finance.qualityIssues.length ? ` (${finance.qualityIssues.length})` : ""}</button>`).join("")}</nav>
     ${content}
   `;
