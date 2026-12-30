@@ -5,9 +5,13 @@
   "description": "Agodly ATS — single Next.js app (frontend + API + SQLite/Prisma)",
   "scripts": {
     "predev": "npm run prisma:generate && npm run prisma:migrate:deploy",
-    "dev": "next dev",
+    "dev": "next dev --webpack",
+    "demo:agents": "tsx scripts/mock-ingestion.ts --agents",
+    "demo:matching": "tsx scripts/mock-ingestion.ts --matching",
+    "evaluate:matching": "tsx scripts/evaluate-matching.ts",
+    "demo:ingestion": "tsx scripts/mock-ingestion.ts",
     "prebuild": "npm run prisma:generate",
-    "build": "next build",
+    "build": "next build --webpack",
     "prestart": "npm run prisma:migrate:deploy",
     "start": "next start",
     "typecheck": "tsc --noEmit",
@@ -24,19 +28,19 @@
     "release:check": "npm run prisma:generate && npm run lint && npm run typecheck && npm test && npm run prisma:validate && npm run build"
   },
   "dependencies": {
-    "@prisma/adapter-better-sqlite3": "^7.8.0",
-    "@prisma/client": "^7.8.0",
+    "@prisma/adapter-better-sqlite3": "7.10.1",
+    "@prisma/client": "7.10.1",
     "better-sqlite3": "^12.11.1",
-    "csv-parse": "^5.5.6",
+    "csv-parse": "7.0.3",
     "dotenv": "^16.4.5",
+    "google-auth-library": "^10.9.1",
     "jszip": "^3.10.1",
-    "mammoth": "^1.8.0",
-    "next": "^15.3.4",
-    "openai": "^4.79.2",
+    "mammoth": "1.13.1",
+    "next": "16.5.3",
     "pdf-parse": "^1.1.1",
-    "prisma": "^7.8.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "prisma": "7.10.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
@@ -47,12 +51,20 @@
     "@types/react": "^19.0.12",
     "@types/react-dom": "^19.0.4",
     "eslint": "^9.39.5",
-    "eslint-config-next": "^15.5.23",
+    "eslint-config-next": "16.5.3",
     "tsx": "^4.23.12",
     "typescript": "^5.6.3",
     "typescript-eslint": "^8.67.0"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "overrides": {
+    "effect": "3.22.6",
+    "cross-spawn": "7.1.2",
+    "@xmldom/xmldom": "0.8.15",
+    "fast-uri": "3.1.9",
+    "mysql2": "3.27.0",
+    "zod": "4.6.6"
   }
 }

@@ -1,4 +1,4 @@
-import { access, mkdir, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import Database from "better-sqlite3";
@@ -37,26 +37,35 @@ const backupDir = path.resolve(
 );
 const backupName = `agodly-ats-${timestamp}.sqlite`;
 const backupPath = path.join(backupDir, backupName);
-await mkdir(backupDir, { recursive: true });
+await mkdir(backupDir, { recursive: true, mode: 0o700 });
 
-const source = new Database(sqlitePath, { readonly: true, fileMustExist: true });
+// Publish the backup only after session removal, checkpoint and integrity verification.
+const staging = backupPath + ".partial";
 try {
-  await source.backup(backupPath);
-} finally {
-  source.close();
-}
-
-const backup = new Database(backupPath, { readonly: true, fileMustExist: true });
-let integrityResult;
-try {
-  integrityResult = backup.pragma("integrity_check", { simple: true });
-} finally {
-  backup.close();
-}
-
-if (integrityResult !== "ok") {
-  await unlink(backupPath).catch(() => undefined);
-  throw new Error(`Backup integrity check failed: ${String(integrityResult)}`);
+  const source = new Database(sqlitePath, { readonly: true, fileMustExist: true });
+  try {
+    await source.backup(staging);
+  } finally {
+    source.close();
+  }
+  await chmod(staging, 0o600);
+  const backup = new Database(staging, { fileMustExist: true });
+  try {
+    if (backup.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='RuntimeState'").get()) {
+      backup.prepare("DELETE FROM RuntimeState WHERE key GLOB 'auth-session:v2:*'").run();
+      const result = backup.pragma("wal_checkpoint(TRUNCATE)", { simple: true });
+      if (result !== 0) throw new Error("Backup checkpoint failed");
+    }
+    if (backup.pragma("integrity_check", { simple: true }) !== "ok") {
+      throw new Error("Backup integrity check failed");
+    }
+  } finally {
+    backup.close();
+  }
+  await rename(staging, backupPath);
+} catch (error) {
+  await unlink(staging).catch(() => undefined);
+  throw error;
 }
 
 const backupStats = await stat(backupPath);

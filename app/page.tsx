@@ -37,10 +37,9 @@ export default function HomePage() {
         crossOrigin="anonymous"
       />
       <Script
-        src="https://unpkg.com/mammoth@1.6.0/mammoth.browser.min.js"
+        src="/mammoth-script"
+        integrity="sha384-bQoq4ieEm8Csj50AInBmWbAeEP4t5EXnDZS9LUXf3XyBh09kWLkOpaMb7BxarpIL"
         strategy="afterInteractive"
-        integrity="sha384-nFoSjZIoH3CCp8W639jJyQkuPHinJ2NHe7on1xvlUA7SuGfJAfvMldrsoAVm6ECz"
-        crossOrigin="anonymous"
       />
       <Script src="/ats-script" strategy="afterInteractive" />
     </>

@@ -2,10 +2,10 @@ import type { NextConfig } from "next";
 
 // Content-Security-Policy mirrors the old helmet config, with the additions
 // Next.js requires (inline/eval for hydration and the pdf.js worker). External
-// CDNs used by the UI (fonts, bootstrap CSS, pdf.js, mammoth) are allow-listed.
+// CDNs used by the UI (fonts, bootstrap CSS, pdf.js) are allow-listed.
 const contentSecurityPolicy = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://unpkg.com https://cdn.jsdelivr.net",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net",
   "font-src 'self' https://fonts.gstatic.com",
   "img-src 'self' data: blob:",

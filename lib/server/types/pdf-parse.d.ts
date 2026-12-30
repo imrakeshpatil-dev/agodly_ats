@@ -8,7 +8,7 @@ declare module "pdf-parse" {
     text: string;
   }
 
-  function pdfParse(dataBuffer: Buffer, options?: Record<string, unknown>): Promise<PdfParseResult>;
+  function pdfParse(dataBuffer: Uint8Array, options?: Record<string, unknown>): Promise<PdfParseResult>;
 
   export default pdfParse;
 }

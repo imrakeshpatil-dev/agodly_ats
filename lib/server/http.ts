@@ -74,11 +74,12 @@ export interface HandleOptions {
   auth?: boolean;
   /** Require a founder role (CEO / Managing Director / Admin). Implies auth. */
   founder?: boolean;
+  audit?: (actorId: string | undefined, status: number, action: unknown) => Promise<void>;
 }
 
 type RouteContext = { params?: Record<string, string> | Promise<Record<string, string>> };
 
-export const authenticateRequest = (request: Request): AuthSession | null => {
+export const authenticateRequest = async (request: Request): Promise<AuthSession | null> => {
   const token = extractBearerToken(request.headers.get("authorization") ?? undefined);
   return token ? authService.getSession(token) : null;
 };
@@ -89,30 +90,40 @@ export const authenticateRequest = (request: Request): AuthSession | null => {
 export const handle =
   (controller: Controller, options: HandleOptions = {}) =>
   async (request: Request, context: any = {}): Promise<Response> => {
+    let session: AuthSession | null = null;
+    let action: unknown;
+    let response: Response;
     try {
-      const req = await buildRequest(request, (context ?? {}) as RouteContext);
-
+      // Reject unauthenticated uploads before allocating a multipart body.
       if (options.auth || options.founder) {
-        const session = authenticateRequest(request);
+        session = await authenticateRequest(request);
         if (!session) {
-          return errorResponse(new AppError("Unauthorized", 401));
+          throw new AppError("Unauthorized", 401);
         }
-        req.authUser = session.user;
-        req.authSession = session;
 
         if (options.founder && !isFounderRole(session.user.role)) {
-          return errorResponse(
-            new AppError("Founder access required. Only CEO, Managing Director, or Admin can access this operation.", 403)
-          );
+          throw new AppError("Founder access required. Only CEO, Managing Director, or Admin can access this operation.", 403);
         }
       }
 
+      const req = await buildRequest(request, (context ?? {}) as RouteContext);
+      if (options.audit) action = (req.body as {action?:unknown})?.action;
+      if (session) {
+        req.authUser = session.user;
+        req.authSession = session;
+      }
       const res = new ShimResponse();
       await controller(req as unknown as ExpressRequest, res as unknown as ExpressResponse);
-      return await toResponse(res);
+      response = await toResponse(res);
     } catch (error) {
-      return errorResponse(error);
+      response = errorResponse(error);
     }
+    if (options.audit) {
+      // A failed access-log write must never invite replay of a committed change.
+      try { await options.audit(session?.user.id, response.status, action); }
+      catch { logger.error("Access audit write failed", {status:response.status}); }
+    }
+    return response;
   };
 
 const buildRequest = async (request: Request, context: RouteContext): Promise<ShimRequest> => {

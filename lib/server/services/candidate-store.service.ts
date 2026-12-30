@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { promises as fs } from "fs";
 import path from "path";
 
@@ -129,7 +130,7 @@ class CandidateStoreService {
     });
   }
 
-  private async appendActiveCandidate(input: CandidateInput): Promise<CandidateRecord> {
+  private buildActiveRecord(input: CandidateInput): CandidateRecord {
     const normalized = normalizeCandidateInput(input);
     const now = new Date().toISOString();
     const record: CandidateRecord = {
@@ -163,6 +164,38 @@ class CandidateStoreService {
       mergedInto: null
     };
 
+    return record;
+  }
+
+  // Read the authoritative row inside the caller's transaction. Preserve every
+  // original entry verbatim on append, including legacy fields and deleted rows.
+  async transactionPool(tx: Prisma.TransactionClient) {
+    const row = await tx.runtimeState.findUnique({ where: { key: this.stateKey } });
+    const data = row?.value as unknown as CandidateStoreFile;
+    if (!Array.isArray(data?.candidates) || data.candidates.some((item) => !item?.id)) {
+      throw new AppError("Candidate storage needs review", 409);
+    }
+    return { data, candidates: normalizeCandidateStoreFile(data) };
+  }
+
+  async addReviewedCandidate(tx: Prisma.TransactionClient, input: CandidateInput): Promise<CandidateRecord> {
+    const { data, candidates } = await this.transactionPool(tx);
+    // The normal upload path can infer fields from the summary. Retain only
+    // the reviewed evidence here, including explicit unknowns.
+    const record = normalizeCandidateRecord({ ...this.buildActiveRecord(input), ...input })!;
+    if (candidates.some((other) => {
+      const match = matchCandidateIdentity(record, other);
+      return match.email || match.phone;
+    })) throw new AppError("Candidate data changed. Refresh the review queue.", 409);
+    const value = { ...data, candidates: [...data.candidates, record] };
+    await tx.runtimeState.update({
+      where: { key: this.stateKey }, data: { value: JSON.parse(JSON.stringify(value)) }
+    });
+    return record;
+  }
+
+  private async appendActiveCandidate(input: CandidateInput): Promise<CandidateRecord> {
+    const record = this.buildActiveRecord(input);
     this.records.push(record);
     await this.persist();
     return { ...record };

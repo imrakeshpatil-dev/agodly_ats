@@ -1,3 +1,4 @@
+import { isolatedText } from "./ingestion/isolated-parser";
 import mammoth from "mammoth";
 import pdfParse from "pdf-parse";
 import { parse } from "csv-parse/sync";
@@ -100,6 +101,19 @@ export class CvParserService {
     return candidates;
   }
 
+  // The mock ingestion path never calls an AI provider or uses a filename
+  // as evidence. Existing interactive uploads keep their original behaviour.
+  async readLocalDocument(buffer: Buffer, extension: "pdf" | "docx"): Promise<string> {
+    const raw = await isolatedText(buffer, extension);
+    return cleanResumeText(raw);
+  }
+
+  async parseEvidenceOnly(buffer: Buffer, extension: "pdf" | "docx"): Promise<CandidateInput> {
+    const text = await this.readLocalDocument(buffer, extension);
+    if (text.length < 60 || text.length > 40000) throw new Error("CV needs manual review");
+    return this.extractCandidateFromText(text, "", true);
+  }
+
   async parseResumeFile(buffer: Buffer, extension: string, fileName: string): Promise<CandidateInput> {
     if (extension === "pdf") {
       const parsed = await pdfParse(buffer);
@@ -195,7 +209,7 @@ export class CvParserService {
     };
   }
 
-  private extractCandidateFromText(rawText: string, fileName: string): CandidateInput {
+  private extractCandidateFromText(rawText: string, fileName: string, evidenceOnly = false): CandidateInput {
     const text = cleanResumeText(rawText);
 
     const emailMatch = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
@@ -207,9 +221,9 @@ export class CvParserService {
       .map((line) => line.trim())
       .filter((line) => line.length > 1);
 
-    const name = findLikelyName(lines) || this.extractCandidateFromFilename(fileName).name;
+    const name = findLikelyName(lines) || (evidenceOnly ? "" : this.extractCandidateFromFilename(fileName).name);
     const skills = extractSkills(text, lines);
-    const currentRole = sanitizeRole(findLikelyRole(lines) || inferRole(`${skills.join(" ")} ${text}`));
+    const currentRole = evidenceOnly ? findLikelyRole(lines) : sanitizeRole(findLikelyRole(lines) || inferRole(`${skills.join(" ")} ${text}`));
     const location = findLikelyLocation(lines);
     const education = findLikelyEducation(lines);
     const currentCompany = findLikelyCompany(lines);

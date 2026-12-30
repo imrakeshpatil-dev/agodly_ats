@@ -4,7 +4,8 @@ import { env } from "../config/env";
 import { logger } from "../utils/logger";
 import { hashPassword, timingSafeEqualStrings, verifyPassword } from "../utils/password";
 import { appStateStoreService } from "./app-state-store.service";
-import { runtimeStateService } from "./runtime-state.service";
+import { prisma } from "./prisma.service";
+import { AppError } from "../middleware/error.middleware";
 
 export type AuthRole = "CEO" | "Managing Director" | "Admin" | "TA Manager" | "Recruiter" | "Viewer";
 
@@ -37,37 +38,10 @@ export const isFounderRole = (role: string | undefined): boolean => {
 const COMPANY_EMAIL_DOMAIN = "@agodly.com";
 const SIGNED_TOKEN_VERSION = "v1";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const REVOKED_TOKENS_KEY = "auth-revoked-tokens";
+const SESSION_PREFIX = "auth-session:v2:";
 const DEV_SIGNING_SECRET = "agodly-ats-local-dev-secret";
 
 class AuthService {
-  // jti -> token expiry (ms). Durable revocation list, mirrored in the database
-  // so logouts survive restarts. Single-instance SQLite makes this authoritative.
-  private revokedTokens = new Map<string, number>();
-  private revocationLoaded = false;
-
-  /** Load the persisted revocation list at startup so getSession stays synchronous. */
-  async loadRevokedTokens(): Promise<void> {
-    try {
-      const stored = await runtimeStateService.get<Record<string, number>>(REVOKED_TOKENS_KEY);
-      const now = Date.now();
-      this.revokedTokens.clear();
-      if (stored) {
-        for (const [jti, expiresAt] of Object.entries(stored)) {
-          if (Number.isFinite(expiresAt) && expiresAt > now) {
-            this.revokedTokens.set(jti, expiresAt);
-          }
-        }
-      }
-    } catch (error) {
-      logger.error("Failed to load revoked auth tokens", {
-        error: error instanceof Error ? error.message : String(error)
-      });
-    } finally {
-      this.revocationLoaded = true;
-    }
-  }
-
   async login(email: string, password: string): Promise<{ token: string; user: AuthUser } | null> {
     const normalizedEmail = String(email || "").trim().toLowerCase();
     const normalizedPassword = String(password || "");
@@ -85,22 +59,35 @@ class AuthService {
     return null;
   }
 
-  getSession(token: string): AuthSession | null {
-    const cleanToken = String(token || "").trim();
-    if (!cleanToken) return null;
-    return this.verifySignedSession(cleanToken);
+  // A signed token also needs a live grant. Each login owns a distinct row,
+  // so a concurrent logout cannot overwrite a different session's revocation.
+  async getSession(token: string): Promise<AuthSession | null> {
+    const cleanToken = token.trim();
+    const payload = this.decodeSignedPayload(cleanToken);
+    if (!payload?.user || !payload.createdAt || !payload.jti) return null;
+    const expiresAt = Date.parse(payload.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+    const user = this.normalizeSignedUser(payload.user);
+    if (!user) return null;
+    try {
+      const grant = await prisma.runtimeState.findUnique({
+        where: { key: SESSION_PREFIX + payload.jti }, select: { value: true }
+      });
+      if (grant?.value !== expiresAt) return null;
+    } catch {
+      throw new AppError("Session verification unavailable. Please retry.", 503);
+    }
+    return { token: cleanToken, user, createdAt: payload.createdAt };
   }
 
   async logout(token: string): Promise<void> {
-    const cleanToken = String(token || "").trim();
-    if (!cleanToken) return;
-
-    const payload = this.decodeSignedPayload(cleanToken);
+    const payload = this.decodeSignedPayload(token.trim());
     if (!payload?.jti) return;
-
-    const expiresAt = Date.parse(payload.expiresAt);
-    this.revokedTokens.set(payload.jti, Number.isFinite(expiresAt) ? expiresAt : Date.now() + SESSION_TTL_MS);
-    await this.persistRevokedTokens();
+    try {
+      await prisma.runtimeState.deleteMany({ where: { key: SESSION_PREFIX + payload.jti } });
+    } catch {
+      throw new AppError("Sign-out could not be saved. Please retry.", 503);
+    }
   }
 
   private tryAdminLogin(normalizedEmail: string, normalizedPassword: string): AuthUser | null {
@@ -119,16 +106,27 @@ class AuthService {
     };
   }
 
-  private createSession(user: AuthUser): { token: string; user: AuthUser } {
+  private async createSession(user: AuthUser): Promise<{ token: string; user: AuthUser }> {
     const createdAt = new Date().toISOString();
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+    const jti = crypto.randomUUID();
     const token = this.createSignedToken({
-      jti: crypto.randomUUID(),
+      jti,
       user,
       createdAt,
       expiresAt
     });
 
+    try {
+      await prisma.$transaction([
+        prisma.runtimeState.deleteMany({ where: {
+          key: { startsWith: SESSION_PREFIX }, updatedAt: { lt: new Date(Date.now() - SESSION_TTL_MS) }
+        } }),
+        prisma.runtimeState.create({ data: { key: SESSION_PREFIX + jti, value: Date.parse(expiresAt) } })
+      ]);
+    } catch {
+      throw new AppError("Sign-in is temporarily unavailable. Please retry.", 503);
+    }
     return { token, user };
   }
 
@@ -150,25 +148,6 @@ class AuthService {
     } catch {
       return null;
     }
-  }
-
-  private verifySignedSession(token: string): AuthSession | null {
-    const payload = this.decodeSignedPayload(token);
-    if (!payload || !payload.user || !payload.createdAt || !payload.expiresAt || !payload.jti) return null;
-
-    const expiresAt = Date.parse(payload.expiresAt);
-    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
-
-    if (this.revokedTokens.has(payload.jti)) return null;
-
-    const user = this.normalizeSignedUser(payload.user);
-    if (!user) return null;
-
-    return {
-      token,
-      user,
-      createdAt: payload.createdAt
-    };
   }
 
   private normalizeSignedUser(user: Partial<AuthUser>): AuthUser | null {
@@ -207,26 +186,6 @@ class AuthService {
 
   private decodeBase64Url(value: string): string {
     return Buffer.from(value, "base64url").toString("utf8");
-  }
-
-  private async persistRevokedTokens(): Promise<void> {
-    const now = Date.now();
-    const record: Record<string, number> = {};
-    for (const [jti, expiresAt] of this.revokedTokens.entries()) {
-      if (expiresAt > now) {
-        record[jti] = expiresAt;
-      } else {
-        this.revokedTokens.delete(jti);
-      }
-    }
-
-    try {
-      await runtimeStateService.set(REVOKED_TOKENS_KEY, record);
-    } catch (error) {
-      logger.error("Failed to persist revoked auth tokens", {
-        error: error instanceof Error ? error.message : String(error)
-      });
-    }
   }
 
   /** Hash and store a stored user's password server-side. Returns false if not found. */

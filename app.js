@@ -296,6 +296,7 @@ const SECTION_CONFIG = {
   "bulk-upload": { title: "Bulk Upload", entity: null },
   users: { title: "Users", entity: "users" },
   "team-dashboard": { title: "Team Dashboard", entity: null },
+  "ai-agents": { title: "AI Agents", entity: null },
   diagnostics: { title: "Diagnostics", entity: null },
   revenue: { title: "Revenue", entity: null },
   "recruiter-performance": { title: "Recruiter Performance", entity: null },
@@ -381,6 +382,11 @@ const ui = {
   pipelineFilter: "all",
   pipelineRecruiterFilter: "all",
   pipelineJobFilter: "all",
+  agents: null,
+  mockIngestion: null,
+  mockSearch: null,
+  driveDiscoveryEnabled: false,
+  drivePreview: { loading: false, folders: null, error: "" },
   aiMatch: {
     prompt: "",
     jdText: "",
@@ -726,6 +732,24 @@ function bindEvents() {
     openCurrentUserPasswordPanel();
   });
   el.sectionContainer?.addEventListener("click", onSectionClick);
+  el.sectionContainer?.addEventListener("toggle", (event) => {
+    if (event.target.matches?.("details[data-cv-detail]") && event.target.isConnected && ui.mockSearch) {
+      const key = event.target.dataset.cvDetail;
+      if (event.target.open) ui.mockSearch.open.add(key);
+      else ui.mockSearch.open.delete(key);
+    }
+    if (event.target.matches?.("details[data-mock-review]") && event.target.isConnected && ui.mockIngestion) {
+      const expanded = ui.mockIngestion.expanded ||= new Set();
+      if (event.target.open) expanded.add(event.target.dataset.mockReview);
+      else expanded.delete(event.target.dataset.mockReview);
+      return;
+    }
+    if (!event.target.matches?.("details[data-drive-folder]") || !event.target.isConnected) return;
+    const index = Number(event.target.dataset.driveFolder);
+    const expanded = ui.drivePreview.expanded ||= new Set();
+    if (event.target.open) expanded.add(index);
+    else expanded.delete(index);
+  }, true);
   el.sectionContainer?.addEventListener("change", onSectionChange);
   el.sectionContainer?.addEventListener("input", onSectionInput);
   el.sectionContainer?.addEventListener("keydown", onSectionKeydown);
@@ -751,6 +775,18 @@ function onSectionClick(event) {
   if (!actionNode) return;
 
   const action = actionNode.dataset.action;
+  if (action.startsWith("agent-")) return agentAction(action.slice(6), actionNode);
+  if (ui.mockSearch && action.startsWith("cv-")) return mockSearchAction(action.slice(3), actionNode);
+
+  if (["mock-scan", "mock-refresh", "mock-approve", "mock-dismiss"].includes(action)) {
+    void runMockIngestion(action.slice(5), actionNode.dataset.key);
+    return;
+  }
+
+  if (action === "preview-drive-uploads" || action === "sync-drive-uploads") {
+    void loadDrivePreview(action === "sync-drive-uploads");
+    return;
+  }
 
   if (action === "go-section") {
     goToSection(actionNode.dataset.section || "dashboard");
@@ -1470,6 +1506,32 @@ function onSectionClick(event) {
 }
 
 function onSectionChange(event) {
+  if (ui.agents && event.target.matches("[data-agent-filter]")) {
+    const field = event.target.dataset.agentFilter;
+    if (["uploader", "status", "group", "attention"].includes(field)) ui.agents[field] = event.target.value;
+    ui.agents.limit = 20;
+    renderSection();
+    return;
+  }
+  if (ui.mockSearch && event.target.matches("[data-agent-skill]")) {
+    const skill = event.target.value;
+    if (!skill || ui.mockSearch.loading) return;
+    ui.mockSearch.query = (ui.mockSearch.query.trim() + "\nMandatory: " + skill).trim();
+    ui.mockSearch.data = null;
+    ui.mockSearch.error = "";
+    renderSection();
+    return;
+  }
+  if (ui.mockSearch && event.target.matches("[data-cv-file]")) {
+    if (event.target.files?.[0]) void runMockSearch(event.target.files[0]);
+    return;
+  }
+  if (ui.mockSearch && event.target.matches("[data-cv-rubric]")) {
+    ui.mockSearch.rubric = event.target.value;
+    ui.mockSearch.data = null;
+    renderSection();
+    return;
+  }
   if (event.target.matches("[data-finance-workdays]")) {
     setFinanceWorkdayDraftValue(event.target.dataset.placementId || event.target.dataset.candidateId, event.target.dataset.monthKey, event.target.value);
     return;
@@ -1775,6 +1837,13 @@ function onSectionChange(event) {
 }
 
 function onSectionInput(event) {
+  if (ui.mockSearch && event.target.matches("[data-cv-query]")) {
+    ui.mockSearch.query = event.target.value;
+    ui.mockSearch.data = null;
+    ui.mockSearch.error = "";
+    document.querySelector("[data-cv-results]")?.replaceChildren();
+    return;
+  }
   if (event.target.matches("[data-jd-match-input]")) {
     const field = event.target.dataset.jdMatchInput;
     if (["jobDescription", "followUp", "question"].includes(field)) ui.jobs.jdMatch[field] = event.target.value;
@@ -2395,6 +2464,7 @@ function getAllowedSectionsForCurrentUser() {
   ]);
 
   const role = normalizeUserRole(getCurrentUser()?.role);
+  if (ui.agents && canOpenAgentCentre()) founderSections.add("ai-agents");
   if (canCurrentUserAccessExecutiveFinance()) return new Set([...founderSections, "revenue"]);
   if (canCurrentUserAccessFounderWorkspace()) return founderSections;
   if (READ_ONLY_ROLES.has(role)) return viewerSections;
@@ -2405,7 +2475,8 @@ function getAllowedSectionsForCurrentUser() {
 function renderToolbar() {
   const config = SECTION_CONFIG[ui.activeSection];
   el.pageTitle.textContent = config.title;
-  if (el.periodFilter) el.periodFilter.hidden = ["revenue", "recruiter-performance", "leaderboard", "team-dashboard"].includes(ui.activeSection);
+  el.searchInput.hidden = ui.activeSection === "ai-agents";
+  if (el.periodFilter) el.periodFilter.hidden = ["ai-agents", "revenue", "recruiter-performance", "leaderboard", "team-dashboard"].includes(ui.activeSection);
   el.searchInput.placeholder = canCurrentUserAccessFounderWorkspace()
     ? "Search candidates, jobs, clients"
     : "Search my candidates and assigned jobs";
@@ -2492,6 +2563,12 @@ function renderSection() {
     return;
   }
 
+  if (section === "ai-agents") {
+    if (canOpenAgentCentre() && !ui.agents.data && !ui.agents.error && !ui.agents.loading) void loadAgentCentre();
+    el.sectionContainer.innerHTML = renderAgentCentre();
+    return;
+  }
+
   if (section === "diagnostics") {
     void loadDiagnostics();
     el.sectionContainer.innerHTML = renderDiagnosticsSection();
@@ -2545,6 +2622,11 @@ function goToSection(section) {
   if (!getAllowedSectionsForCurrentUser().has(target)) {
     alert("Your role does not have access to this section.");
     return;
+  }
+  if (target === "ai-agents" && canOpenAgentCentre()) {
+    ui.agents.data = null;
+    ui.agents.error = "";
+    ui.agents.preview = null;
   }
   ui.activeSection = target;
   render();
@@ -3459,6 +3541,9 @@ function renderDashboardSection() {
       </div>
     </section>
 
+    ${ui.mockIngestion && canViewFinance && !isEnvironmentManagedUser(auth.user) ? renderMockIngestionPanel() : ""}
+    ${ui.driveDiscoveryEnabled && canViewFinance && !isEnvironmentManagedUser(auth.user) ? renderDrivePreviewPanel() : ""}
+
     <section class="panel">
       <div class="metrics-grid">
         ${metricCard("Total Candidates", totalCandidates)}
@@ -3534,6 +3619,374 @@ function renderDashboardSection() {
       </div>
     </section>
   `;
+}
+
+function newAgentCentre() {
+  return { tab: "overview", data: null, loading: false, error: "", preview: null, uploader: "", status: "pending", group: "", attention: "", limit: 20 };
+}
+
+function canOpenAgentCentre() {
+  return Boolean(ui.agents && ui.mockIngestion && ui.mockSearch && canCurrentUserAccessExecutiveFinance() && !isEnvironmentManagedUser(auth.user));
+}
+
+async function loadAgentCentre() {
+  const v = ui.agents, token = auth.token;
+  if (!canOpenAgentCentre() || v.loading) return;
+  v.loading = true;
+  v.error = "";
+  try {
+    const response = await fetch(buildApiUrl("/api/agents/control-centre"), {
+      cache: "no-store", signal: AbortSignal.timeout(20000), headers: getAuthHeaders()
+    });
+    const body = await response.json();
+    if (!response.ok || !body.success) throw new Error(body.error?.message || "Could not refresh reports.");
+    v.data = body.data;
+  } catch (e) {
+    v.error = e.message || "Could not refresh reports.";
+    v.data = null;
+  } finally {
+    v.loading = false;
+    if (ui.agents === v && auth.token === token && ui.activeSection === "ai-agents") renderSection();
+  }
+}
+
+function agentAction(action, node) {
+  if (!canOpenAgentCentre()) return;
+  const v = ui.agents;
+  if (action === "refresh") {
+    v.preview = null;
+    return void runMockIngestion("refresh");
+  }
+  if (action === "preview" || action === "sync") {
+    if (action === "sync" && !v.preview) return;
+    v.tab = "inbox";
+    return void runMockIngestion(action);
+  }
+  if (action === "cancel") v.preview = null;
+  if (action === "more") v.limit += 20;
+  if (action === "tab") {
+    v.tab = node.dataset.tab;
+    if (v.tab === "log" && !ui.mockIngestion.loading) void loadAgentCentre();
+    if (v.tab === "intelligence") v.attention = node.dataset.attention || "";
+    if (v.tab === "inbox" && node.dataset.status) {
+      v.status = node.dataset.status;
+      v.uploader = node.dataset.uploader || "";
+    }
+    if (v.tab === "search" && node.dataset.job && !ui.mockSearch.loading) {
+      ui.mockSearch = newMockSearch();
+      ui.mockSearch.query = node.dataset.job;
+    }
+  }
+  renderSection();
+  if (action === "tab") {
+    const target = v.attention && v.tab === "intelligence" ? ".agent-attention" : ".agents";
+    document.querySelector(target)?.scrollIntoView({ block: "start" });
+  }
+}
+
+function agentTime(iso) {
+  return iso ? new Date(iso).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: true }) + " IST" : "Never";
+}
+
+function agentTable(headers, rows, empty = "No records in this view.") {
+  return rows.length ? `<div class="agent-table" data-scroll-preserve><table><thead><tr>${headers.map(h => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>
+    <tbody>${rows.map(row => `<tr>${row.map((cell, i) => `<td data-label="${escapeHtml(headers[i])}">${cell}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
+    : `<p class="agent-empty">${escapeHtml(empty)}</p>`;
+}
+
+function agentSelect(key, title, options, value) {
+  return `<label>${title}<select data-agent-filter="${key}">${options.map(([id, name]) =>
+    `<option value="${escapeHtml(id)}" ${value === id ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>`;
+}
+
+function agentMetric(title, value, note, tab, status = "") {
+  return `<button class="agent-metric" data-action="agent-tab" data-tab="${tab}" data-status="${status}">
+    <span>${title}</span><b>${value}</b><small>${note}</small></button>`;
+}
+
+function renderAgentOverview(data) {
+  const c = data.counts, r = data.recruitment, pending = data.pendingCounts;
+  const tasks = [
+    [c.ready, "Ready for approval", "ready", "green"],
+    [c.pending - c.ready, "Flagged for review", "flagged", "gold"],
+    [c.imported, "Imported", "imported", "blue"],
+    [c.dismissed, "Dismissed", "dismissed", "grey"]
+  ];
+  return `<div class="agent-metrics">
+      ${agentMetric("Files detected", c.detected, c.extracted + " successfully extracted", "inbox", "all")}
+      ${agentMetric("Pending review", c.pending, c.ready + " ready for approval", "inbox", "pending")}
+      ${agentMetric("Open requirements", r.open.length, r.open.reduce((sum,j) => sum + j.openings, 0) + " positions", "intelligence")}
+      ${agentMetric("Candidate pool", r.poolSize, "+" + r.weeks.reduce((n,w) => n + w.count, 0) + " added in 28 days", "search")}
+    </div>
+    <div class="agent-split">
+      <section class="panel"><div class="agent-row"><h3>CV ingestion</h3><button class="agent-link" data-action="agent-tab" data-tab="inbox" data-status="all">View queue →</button></div>
+        <p class="agent-note">Last sync · ${agentTime(data.lastSync)}</p>
+        <div class="agent-segments" aria-hidden="true">${tasks.filter(([n]) => n).map(([n,,,colour]) => `<span class="${colour}" style="flex:${n}"></span>`).join("")}</div>
+        ${tasks.map(([n,label,status,colour]) => `<button class="agent-task" data-action="agent-tab" data-tab="inbox" data-status="${status}"><i class="${colour}"></i>${label}<b>${n}</b></button>`).join("")}
+      </section>
+      <section class="panel"><div class="agent-row"><h3>Needs attention</h3><button class="agent-link" data-action="agent-tab" data-tab="intelligence">Recruitment →</button></div>
+        <p class="agent-note">Select a row to investigate.</p>
+        ${[[pending.failed, "Failed extractions", "pending-failed"], [pending.exact + pending.possible, "Exact or possible duplicates", "pending-duplicates"],
+          [r.attention.filter(a => a.feedback).length,"Awaiting client feedback","","feedback"], [r.attention.filter(a => a.due).length,"Overdue follow-ups","","due"]]
+          .map(([n,label,status,attention]) => `<button class="agent-task issue" data-attention="${attention || ""}" data-action="agent-tab" data-tab="${status ? "inbox" : "intelligence"}" data-status="${status}"><b>${n}</b>${label}<span>→</span></button>`).join("")}
+      </section>
+    </div>
+    <section class="panel"><div class="agent-row"><h3>Recruiter uploads</h3><span class="agent-note">All synced versions · by uploader</span></div>
+      ${agentTable(["Recruiter", "Uploaded", "Extracted", "Duplicates¹", "Failed", "Pending", "Imported", "Last upload"], data.uploads.map(u => [
+        `<button class="agent-link" data-action="agent-tab" data-tab="inbox" data-status="all" data-uploader="${escapeHtml(u.id)}">${escapeHtml(u.name)} →</button>`,
+        u.detected, u.extracted, u.exact + u.possible, u.failed, u.pending, u.imported, agentTime(u.lastUpload)]))}
+      <p class="agent-note">¹ Exact and possible duplicates. Extraction, duplicate checks and approval status can overlap.</p>
+    </section>
+    <section class="panel agent-planned"><h3>Planned agents</h3>
+      <span>Business Development · Inactive</span><span>Executive Intelligence · Inactive</span></section>`;
+}
+
+function renderAgentInbox(v, data) {
+  const c = data.counts, view = ui.mockIngestion;
+  const options = [["all","All files"],["pending","Pending review"],["ready","Ready for approval"],["flagged","Flagged for review"],
+    ["pending-duplicates","Pending duplicates"],["pending-failed","Pending failed extractions"],
+    ["duplicates","Exact or possible duplicates"],["updated","Updated CVs"],["failed","Failed extraction"],["incomplete","Incomplete"],
+    ["unsupported","Unsupported"],["extracted","Extracted"],["imported","Imported"],["dismissed","Dismissed"]];
+  const rows = (view.rows || []).filter(row => {
+    if (v.uploader && row.uploaderId !== v.uploader) return false;
+    if (v.status === "all") return true;
+    if (v.status.startsWith("pending-") && row.status !== "PENDING") return false;
+    if (v.status === "pending-failed") return row.outcome === "FAILED";
+    if (v.status === "duplicates" || v.status === "pending-duplicates") return ["EXACT_DUPLICATE","PROBABLE_DUPLICATE"].includes(row.classification);
+    if (v.status === "updated") return row.classification === "UPDATED_CV";
+    if (["ready", "flagged"].includes(v.status)) return row.status === "PENDING" && (row.classification === "NEW") === (v.status === "ready");
+    return [row.status, row.outcome].includes(v.status.toUpperCase());
+  });
+  const preview = v.preview;
+  return `${preview ? `<section class="panel agent-preview"><div class="agent-row"><h3>Inbox preview · ${preview.added} new versions</h3>
+      <div class="agent-row"><button class="tool-btn" data-action="agent-cancel" ${view.loading ? "disabled" : ""}>Cancel</button>
+      <button class="tool-btn primary" data-action="agent-sync" ${view.loading ? "disabled" : ""}>Sync to queue</button></div></div>
+      <p class="agent-note">Only new versions enter the queue. Each import needs a separate approval.</p>
+      ${agentTable(["File", "Folder owner", "Finding", "Sync status"], preview.files.map(f => [f.fileName, f.owner, f.classification.toLowerCase().replaceAll("_"," "), f.change].map(escapeHtml)))}</section>` : ""}
+    <section class="panel"><div class="agent-row"><h3>Ingestion summary</h3><span class="agent-note">Last sync · ${agentTime(data.lastSync)}</span></div>
+      <p class="agent-note">All ${c.detected} files · ${c.extracted} successfully extracted · ${c.failed} failed · ${c.incomplete} incomplete · ${c.unsupported} unsupported</p>
+      <p class="agent-note">${c.exact} exact duplicates · ${c.possible} possible duplicates · ${c.updated} updated CVs</p>
+      <div class="agent-filters">${agentSelect("uploader","Uploaded by", [["","All recruiters"], ...data.uploads.map(u => [u.id, u.name])], v.uploader)}
+        ${agentSelect("status","Show",options,v.status)}<span>${rows.length} of ${c.detected} files</span></div></section>
+    ${renderMockIngestionPanel(rows)}`;
+}
+
+function renderAgentIntelligence(r) {
+  const filter = ui.agents.attention;
+  const attention = r.attention.filter(a => !filter || a[filter]);
+  const max = Math.max(1, ...r.pipeline.map(s => s.count));
+  const peak = Math.max(1, ...r.weeks.map(w => w.count));
+  const date = day => new Date(day + "T00:00:00Z").toLocaleDateString("en-IN",{ timeZone:"UTC", day:"numeric",month:"short" });
+  const bars = (rows, top) => rows.map(([label,count]) => `<div class="agent-bar"><span>${escapeHtml(label)}</span><div><i style="width:${count * 100 / top}%"></i></div><b>${count}</b></div>`).join("");
+  return `<div class="agent-split">
+    <section class="panel"><h3>Submission pipeline</h3><p class="agent-note">Current stage · one count per profile</p>${bars(r.pipeline.map(s => [s.stage, s.count]), max)}</section>
+    <section class="panel"><h3>Candidate pool growth</h3><p class="agent-note">Active profiles added · four weeks ending ${date(r.today)}</p>${bars(r.weeks.map(w => [date(w.from) + " – " + date(w.to), w.count]), peak)}</section>
+    </div>
+    <section class="panel"><h3>Open requirements · ${r.open.length}</h3><p class="agent-note">Oldest first · calendar days since opening</p>
+      ${agentTable(["Requirement","Recruiter","Days open","Positions","In pipeline","Action"], r.open.map(j => [
+        escapeHtml(j.title), escapeHtml(j.owner), j.age, j.openings, j.inProgress,
+        `<button class="agent-link" data-action="agent-tab" data-tab="search" data-job="${escapeHtml(j.title)}">Find candidates →</button>`]))}</section>
+    <section class="panel agent-attention"><div class="agent-row"><h3>Follow-ups &amp; feedback</h3>
+      <div class="agent-filters">${agentSelect("attention", "Show", [["","All outstanding"],["feedback","Pending feedback"],["due","Overdue follow-ups"]], filter)}</div></div><p class="agent-note">Past due before today in India, or awaiting feedback at client review or interview.</p>
+      ${agentTable(["Candidate","Recruiter","Stage","Follow-up overdue since","Feedback"], attention.map(a => [a.name, a.owner, a.stage, a.due || "—", a.feedback ? "Pending" : "—"].map(escapeHtml)), "No outstanding follow-ups or feedback.")}</section>
+    <section class="panel"><h3>Recruiter activity</h3><p class="agent-note">Current assignments · interviews and offers are included in the pipeline.</p>
+      ${agentTable(["Recruiter","Pool","Added in 28 days","In pipeline","Interviews","Offers","Overdue"],r.recruiters.map(u => [escapeHtml(u.name),u.pool,u.added,u.pipeline,u.interviews,u.offers,u.overdue]))}</section>`;
+}
+
+function renderAgentLog(v, data) {
+  const events = data.events.filter(e => !v.group || e.group === v.group);
+  return `<section class="panel"><div class="agent-row"><h3>Processing log · ${events.length} events</h3>
+    <div class="agent-filters">${agentSelect("group", "Activity", [["","All activity"],["Sync","Sync runs"],["Ingestion","File processing"],["Search","Candidate search"],["Access","Access checks · latest 200"]], v.group)}</div></div>
+    ${agentTable(["Time","Actor","Activity","Details"], events.slice(0,v.limit).map(e => [agentTime(e.at), e.actor, e.action, e.detail.replaceAll("_"," ")].map(escapeHtml)), "No activity yet for this filter.")}
+    ${events.length > v.limit ? '<button class="tool-btn" data-action="agent-more">Show more</button>' : ""}</section>`;
+}
+
+function renderAgentCentre() {
+  if (!canOpenAgentCentre()) return renderAccessDeniedPanel("Executive demo access required.");
+  const v = ui.agents, data = v.data, inbox = ui.mockIngestion;
+  const disabled = v.loading || inbox.loading ? "disabled" : "";
+  const tabs = [["overview","Overview"],["inbox","CV ingestion"],["search","Candidate search"],["intelligence","Recruitment intelligence"],["log","Processing log"]];
+  return `<div class="agents">
+    <header class="panel"><div class="agent-row"><div><p class="workspace-kicker">Synthetic data · Offline demo</p>
+      <h2 class="panel-title">AI Agent Control Centre</h2>
+      <p class="agent-note">Manual sync and approvals only. Drive, email and live AI are off.</p></div>
+      <div class="agent-row"><button class="tool-btn" data-action="agent-refresh" ${disabled}>${disabled ? "Checking…" : "Refresh"}</button>
+      <button class="tool-btn primary" data-action="agent-preview" ${disabled}>Preview inbox</button></div></div>
+      <nav aria-label="Agent views">${tabs.map(([id,label]) => `<button data-action="agent-tab" data-tab="${id}" aria-pressed="${id === v.tab}">${label}${id === "inbox" && data ? " · " + data.counts.pending : ""}</button>`).join("")}</nav>
+    </header>
+    ${v.error || inbox.error ? `<p role="alert">${escapeHtml(v.error || inbox.error)} Use Refresh to retry.</p>` : ""}
+    ${v.tab !== "inbox" && inbox.message ? `<p role="status">${escapeHtml(inbox.message)}</p>` : ""}
+    ${!data ? v.loading ? '<p role="status">Loading demo activity…</p>' : "" :
+      v.tab === "overview" ? renderAgentOverview(data) : v.tab === "inbox" ? renderAgentInbox(v,data) :
+      v.tab === "log" ? renderAgentLog(v,data) : v.tab === "search" ? renderMockSearch() : renderAgentIntelligence(data.recruitment)}
+  </div>`;
+}
+
+async function runMockIngestion(action, key = "") {
+  if (!ui.mockIngestion || ui.mockIngestion.loading || !canCurrentUserAccessExecutiveFinance()) return;
+  const view = ui.mockIngestion;
+  const row = view.rows?.find((item) => item.key === key);
+  if (action === "approve" && (!row || row.classification !== "NEW" ||
+      !confirm(`Import ${row.profile.name} for ${row.owner} into the local demo ATS?`))) return;
+  if (action === "dismiss" && (!row || !confirm("Dismiss this upload without creating or changing a candidate?"))) return;
+  const token = auth.token;
+  view.loading = true;
+  view.error = "";
+  view.message = "";
+  renderSection();
+  try {
+    const read = action === "refresh";
+    const response = await fetch(buildApiUrl("/api/agents/ingestion"), {
+      method: read ? "GET" : "POST", cache: "no-store", signal: AbortSignal.timeout(30000),
+      headers: getAuthHeaders(read ? {} : { "Content-Type": "application/json" }),
+      body: read ? undefined : JSON.stringify({ action, key, reviewId: row?.reviewId, previewId: action === "sync" ? ui.agents?.preview?.previewId : undefined })
+    });
+    const body = await response.json();
+    if (auth.token !== token || ui.mockIngestion !== view) return;
+    if (ui.agents) ui.agents.preview = null;
+    if (action === "preview" && response.ok && body.success && body.preview && ui.agents) {
+      ui.agents.preview = body.preview;
+      return;
+    }
+    if (!response.ok || !body.success || !Array.isArray(body.rows)) {
+      throw new Error(body?.error?.message || "Could not load the review queue.");
+    }
+    view.rows = body.rows;
+    view.message = body.message;
+    if (action === "sync" && ui.agents) { ui.agents.uploader = ""; ui.agents.status = "pending"; }
+    if (action === "approve") {
+      if (ui.mockSearch) ui.mockSearch.data = null;
+      await hydrateStateFromBackend({ background: true });
+    }
+    if (ui.activeSection === "ai-agents" && ui.mockIngestion === view) await loadAgentCentre();
+  } catch (error) {
+    view.error = error instanceof Error ? error.message : "Refresh the review queue.";
+    view.rows = null;
+    if (ui.agents && ui.mockIngestion === view) ui.agents.preview = null;
+  } finally {
+    view.loading = false;
+    if (auth.token === token && ["dashboard","ai-agents"].includes(ui.activeSection) && ui.mockIngestion === view) renderSection();
+  }
+}
+
+function renderMockIngestionPanel(filteredRows) {
+  const view = ui.mockIngestion;
+  const rows = filteredRows || view.rows || [];
+  const pending = rows.filter((row) => row.status === "PENDING");
+  const ready = pending.filter((row) => row.classification === "NEW").length;
+  const labels = { NEW: "Ready for approval", EXACT_DUPLICATE: "Exact duplicate", UPDATED_CV: "Updated CV",
+    PROBABLE_DUPLICATE: "Possible duplicate", REVIEW: "Needs review", IMPORTED: "Imported", DISMISSED: "Dismissed" };
+  const field = (title, value) => `<div><dt>${escapeHtml(title)}</dt><dd>${escapeHtml(value || "Unconfirmed")}</dd></div>`;
+  const disabled = view.loading ? "disabled" : "";
+  const renderRow = (row) => {
+    const profile = row.profile;
+    const open = row.status === "PENDING";
+    const label = labels[open ? row.classification : row.status];
+    const approval = open && row.classification === "NEW";
+    const key = escapeHtml(row.key);
+    return `<details data-mock-review="${key}" ${view.expanded?.has(row.key) ? "open" : ""}>
+      <summary><strong>${escapeHtml(profile?.name || row.fileName)}</strong>
+        <span class="meta">${escapeHtml(row.owner)}</span><span class="mock-status ${approval ? "ready" : ""}">${escapeHtml(label)}</span></summary>
+      <div class="mock-details">
+        <p class="meta">${escapeHtml(row.fileName)} · v${escapeHtml(row.version)} · Uploaded by ${escapeHtml(row.uploader)} · ${escapeHtml(row.uploadedAt.slice(0, 10))}</p>
+        ${open ? `<p>${escapeHtml(row.reason)}</p>` : ""}
+        ${profile ? `<dl>
+          ${field("Current role", profile.role)}${field("Organisation", profile.company)}
+          ${field("Experience", profile.experience == null ? "" : profile.experience + " years")}
+          ${field("Email", profile.email)}${field("Phone", profile.phone)}${field("Location", profile.location)}
+          ${field("Skills", profile.skills.join(", "))}${field("Education", profile.education)}
+          ${field("Certifications", profile.certifications.join(", "))}
+          ${field("Notice period", profile.commercial.noticePeriod)}${field("Availability", profile.commercial.availability)}
+          ${field("Contract rate", profile.commercial.contractRate)}
+          ${field("Current compensation", profile.commercial.currentCompensation)}${field("Expected compensation", profile.commercial.expectedCompensation)}
+          ${field("Preferred location", profile.commercial.preferredLocation)}${field("Shift flexibility", profile.commercial.shiftFlexibility)}
+          ${field("Hiring preference", profile.commercial.hiringPreference)}
+        </dl>${profile.projects.map((project) => `<p>${escapeHtml(project)}</p>`).join("")}` : ""}
+        <p class="meta">${row.history.map((event) => escapeHtml(event.action + " by " + event.actor + " · " + new Date(event.at).toLocaleString())).join("<br>")}</p>
+        ${approval ? `<button class="tool-btn" data-action="mock-approve" data-key="${key}" ${disabled}>Approve &amp; import</button>` : ""}
+        ${open ? `<button class="tool-btn" data-action="mock-dismiss" data-key="${key}" ${disabled}>Dismiss upload</button>` : ""}
+      </div></details>`;
+  };
+  return `<section class="panel mock-inbox" aria-busy="${Boolean(view.loading)}">
+    <div class="section-heading-row"><div>
+      <p class="panel-kicker">Local demo · Synthetic data</p><h2 class="panel-title">CV review queue</h2>
+      <p class="panel-subtitle">${filteredRows ? "Open a file to check the extracted details. Only new profiles can be imported." : "Scan sample folders, review extracted details and approve one profile at a time. No live Drive connection."}</p>
+    </div>${filteredRows ? "" : `<div class="mock-actions">
+      <button class="tool-btn" data-action="mock-scan" ${disabled}>Scan sample CVs</button>
+      <button class="tool-btn" data-action="mock-refresh" ${disabled}>Refresh queue</button>
+    </div>`}</div>
+    <p role="status" class="meta">${escapeHtml(view.loading ? "Checking…" : view.message || "")}</p>
+    ${view.error ? `<p role="alert">${escapeHtml(view.error)}</p>` : ""}
+    ${view.rows ? `<div class="mock-counts"><span>${rows.length} files</span><span>${ready} ready</span>
+      <span>${pending.length - ready} flagged</span><span>${rows.filter((row) => row.status === "IMPORTED").length} imported</span>
+      <span>${rows.filter((row) => row.status === "DISMISSED").length} dismissed</span></div>` : ""}
+    ${filteredRows && !rows.length && !view.loading ? '<p class="agent-empty">No files match these filters.</p>' : ""}
+    ${pending.map(renderRow).join("")}${rows.filter((row) => row.status !== "PENDING").map(renderRow).join("")}
+  </section>`;
+}
+
+async function loadDrivePreview(sync = false) {
+  if (!ui.driveDiscoveryEnabled || !canCurrentUserAccessExecutiveFinance() || isEnvironmentManagedUser(auth.user) || ui.drivePreview.loading) return;
+  const sessionToken = auth.token;
+  const previewId = ui.drivePreview.previewId;
+  if (sync && !previewId) return;
+  ui.drivePreview = { loading: true, syncing: sync, folders: null, error: "" };
+  renderSection();
+  try {
+    const response = await fetch(buildApiUrl("/api/agents/drive/preview"), {
+      method: sync ? "POST" : "GET",
+      headers: getAuthHeaders(sync ? { "Content-Type": "application/json" } : {}),
+      body: sync ? JSON.stringify({ previewId }) : undefined,
+      cache: "no-store",
+      signal: AbortSignal.timeout(120000)
+    });
+    const body = await response.json();
+    if (!response.ok || !body.success || !Array.isArray(body.folders)) {
+      throw new Error(body?.error?.message || "Drive preview is unavailable.");
+    }
+    if (auth.token !== sessionToken || !ui.driveDiscoveryEnabled || !canCurrentUserAccessExecutiveFinance()) return;
+    ui.drivePreview = {
+      folders: body.folders, previewId: sync ? null : body.previewId,
+      message: sync ? `Recorded ${body.added} new file versions. No candidates were imported.` : ""
+    };
+  } catch (error) {
+    if (auth.token === sessionToken) ui.drivePreview.error = error instanceof Error ? error.message : "Drive preview is unavailable.";
+  } finally {
+    if (auth.token === sessionToken) {
+      ui.drivePreview.loading = false;
+      if (ui.activeSection === "dashboard") renderSection();
+    }
+  }
+}
+
+function renderDrivePreviewPanel() {
+  const view = ui.drivePreview;
+  const folders = Array.isArray(view.folders) ? view.folders : [];
+  const count = folders.reduce((n, folder) => n + folder.files.length, 0);
+  const ready = folders.some((folder) => folder.files.some((file) => file.tracking === "New version"));
+  return `<section class="panel drive-preview" aria-busy="${Boolean(view.loading)}">
+    <div class="section-heading-row">
+      <div>
+        <p class="panel-kicker">AI recruitment agent</p>
+        <h2 class="panel-title">Drive CV preview</h2>
+        <p class="panel-subtitle">Check file types and sizes by recruiter. Sync records file versions in the ATS without opening CVs, importing candidates or changing Drive.</p>
+      </div>
+      <div class="drive-actions">
+        <button class="tool-btn" type="button" data-action="preview-drive-uploads" ${view.loading ? "disabled" : ""}>
+          ${view.loading ? (view.syncing ? "Syncing…" : "Checking…") : "Preview Drive uploads"}
+        </button>
+        ${view.previewId && ready ? '<button class="tool-btn" type="button" data-action="sync-drive-uploads">Sync file list</button>' : ""}
+      </div>
+    </div>
+    ${view.error ? `<p role="alert" class="finance-data-warning">${escapeHtml(view.error)}</p>` : ""}
+    ${view.folders ? `<p role="status" class="meta">${count} files across ${folders.length} folders. ${escapeHtml(view.message || "")}</p>` : ""}
+    ${folders.map((folder, index) => `<details data-drive-folder="${index}" ${view.expanded?.has(index) ? "open" : ""}>
+      <summary>${escapeHtml(findById(state.users, folder.ownerUserId)?.name || "Mapped recruiter")} · ${folder.files.length} files</summary>
+      ${folder.files.length ? `<ul>${folder.files.map((file) =>
+        `<li><span dir="auto">${escapeHtml(file.name)}</span><span class="meta">${escapeHtml(file.eligibility)} · ${escapeHtml(file.tracking)}</span></li>`
+      ).join("")}</ul>` : "<p>No files found.</p>"}
+    </details>`).join("")}
+  </section>`;
 }
 
 function renderRecruiterDailyWorkspace(candidates) {
@@ -4635,7 +5088,138 @@ function renderHiringDemandInsights() {
   `;
 }
 
+function newMockSearch() {
+  return { query: "", rubric: "standard", data: null, selected: [], loading: false, error: "", compare: false, open: new Set() };
+}
+
+function mockExamples() {
+  return [
+    ["Oracle OPM", "Find Oracle OPM consultants with 10+ years of experience."],
+    ["Revenue Cloud", "Find Salesforce Revenue Cloud architects with hands-on RLM implementation.\nPreferred: CPQ"],
+    ["Oracle Fusion", "Oracle Fusion technical consultant with VBS, VBCS and Redwood\nPreferred: OIC"],
+    ["Data engineering", "Find Microsoft Fabric data engineers with seven or more years of experience.\nPreferred: Python, SQL"],
+    ["EBS SCM", "Find Oracle EBS SCM functional consultants."]
+  ];
+}
+
+async function runMockSearch(file) {
+  const view = ui.mockSearch;
+  if (!view || view.loading || !auth.token) return;
+  const token = auth.token;
+  view.loading = true;
+  view.error = "";
+  view.data = null;
+  view.selected = [];
+  view.compare = false;
+  view.open.clear();
+  renderSection();
+  try {
+    const body = new FormData();
+    if (file) body.append("jd", file);
+    else {
+      body.append("query", view.query);
+      body.append("rubric", view.rubric);
+    }
+    const response = await fetch(buildApiUrl("/api/agents/matching"), { method: "POST", headers: getAuthHeaders(), body });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.success) throw new Error(payload.error?.message || "Search unavailable. Try again.");
+    if (file) view.query = payload.query;
+    else view.data = payload;
+  } catch (e) {
+    view.error = e.message || "Search unavailable.";
+  } finally {
+    view.loading = false;
+    if (auth.token === token && ui.mockSearch === view && ["jobs","ai-agents"].includes(ui.activeSection)) renderSection();
+  }
+}
+
+function mockSearchAction(action, node) {
+  const view = ui.mockSearch;
+  if (!view || view.loading) return;
+  const id = node.dataset.id;
+  if (action === "search") return void runMockSearch();
+  if (action === "download") {
+    const candidate = findCandidateByIdAnywhere(id);
+    if (candidate) void downloadSelectedCandidateResume(candidate);
+    else alert("This CV is no longer available. Run the search again.");
+    return;
+  }
+  if (action === "reset") ui.mockSearch = newMockSearch();
+  if (action === "example") {
+    view.query = mockExamples()[Number(node.dataset.index)][1];
+    view.data = null;
+    view.error = "";
+  }
+  if (action === "select") {
+    if (view.selected.includes(id)) view.selected = view.selected.filter(key => key !== id);
+    else if (view.selected.length < 3) view.selected.push(id);
+    if (view.selected.length < 2) view.compare = false;
+  }
+  if (action === "compare") view.compare = !view.compare;
+  renderSection();
+  if (action === "compare") document.querySelector(".cv-summary")?.scrollIntoView({ block: "start" });
+}
+
+function renderMockSearch() {
+  const v = ui.mockSearch;
+  const disabled = v.loading ? "disabled" : "";
+  return `<section class="panel jd-match-workspace cv-search" aria-label="CV matching">
+    <div class="jd-match-header"><div><p class="workspace-kicker">Local demo · Synthetic CVs only</p>
+      <h2 class="panel-title">Find candidates</h2>
+      <p class="panel-subtitle">Search your accessible CVs by role or job description. This demo uses evidence rules and makes no hiring decisions.</p></div>
+      <button class="tool-btn" data-action="cv-reset" ${disabled}>New search</button></div>
+    <div class="cv-tools">${mockExamples().map(([label], i) => `<button class="tool-btn" data-action="cv-example" data-index="${i}" ${disabled}>${label}</button>`).join("")}</div>
+    ${ui.activeSection === "ai-agents" ? `<label class="agent-skill">Require a skill <select data-agent-skill ${disabled}><option value="">Add to requirements…</option>${["OPM","Oracle Fusion","EBS","SCM","VBS","VBCS","Redwood","OIC","Revenue Cloud","RLM","CPQ","Microsoft Fabric","Python","SQL","Power BI"].map(skill => `<option>${skill}</option>`).join("")}</select></label>` : ""}
+    <label class="jd-match-composer"><span>Requirements</span>
+      <textarea data-cv-query maxlength="12000" rows="3" placeholder="Find Oracle OPM consultants with 10+ years of experience…" ${disabled}>${escapeHtml(v.query)}</textarea></label>
+    <div class="cv-tools"><label class="cv-file tool-btn">Load sample JD<input type="file" accept=".pdf,.docx,.txt" data-cv-file ${disabled}></label>
+      <label>Scoring <select data-cv-rubric ${disabled}>${[["standard","Balanced"],["implementation","Implementation"],["leadership","Leadership"]].map(([id,label]) => `<option value="${id}" ${v.rubric === id ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+      <button class="tool-btn primary" data-action="cv-search" ${disabled}>${v.loading ? "Reading…" : "Find candidates"}</button></div>
+    <details data-cv-detail="guide" ${v.open.has("guide") ? "open" : ""}><summary>How to specify requirements</summary>
+      <p>Use a synthetic PDF, DOCX or TXT up to 1 MB. Check the extracted text before searching. Supported skills are required unless marked Preferred. Use separate lines such as “Mandatory: OPM, SQL” and “Preferred: Python”. Years refer to total experience unless you name the skill, as in “5 years in OPM”.</p>
+      <p>For strict limits use one per line, such as “Availability: 30 days”, “Shift: India”, “Location: Pune”, “Duration: 12 months”, “Model: C2C”${canCurrentUserAccessExecutiveFinance() ? " or “Rate: 160000” (monthly INR ceiling)" : ""}. These checks never add points. Verify the interpreted requirements below, especially for free-form JDs.</p></details>
+    <div aria-live="polite" data-cv-results>${v.error ? `<p role="alert">${escapeHtml(v.error)}</p>` : ""}${v.data ? renderMockResults(v) : ""}</div>
+  </section>`;
+}
+
+function renderMockResults(v) {
+  const { requirements: r, matches, review, searched, noCv } = v.data;
+  const scope = [r.role, r.minYears ? r.minYears + "+ " + (r.experienceSkill || "total") + " years" : "", ...r.mandatory,
+    ...r.preferred.map(s => "Preferred · " + s), ...Object.entries(r.constraints).map(([k, val]) => k + " · " + val)].filter(Boolean);
+  const selected = [...matches, ...review].filter(c => v.selected.includes(c.id));
+  const cards = rows => rows.map(c => renderMockMatch(c, v)).join("");
+  return `<div class="cv-summary"><div><h3>${matches.length} suitable ${matches.length === 1 ? "match" : "matches"}</h3>
+    <p>${searched} accessible profiles · ${noCv} without readable CVs · ${review.length} with gaps</p></div>
+    <button class="tool-btn" data-action="cv-compare" ${selected.length < 2 ? "disabled" : ""}>${v.compare ? "Back to results" : "Compare (" + selected.length + "/3)"}</button></div>
+    <div class="cv-tags">${scope.map(s => `<span>${escapeHtml(s)}</span>`).join("")}</div>
+    ${v.compare ? `<div class="cv-grid comparing">${cards(selected)}</div>` :
+      `<div class="cv-grid">${cards(matches)}</div>${!matches.length ? "<p>No CV met every requirement. No criteria were relaxed.</p>" : ""}
+       ${review.length ? `<details data-cv-detail="review" ${v.open.has("review") ? "open" : ""}><summary>Review gaps · ${review.length} excluded from matches</summary><div class="cv-grid">${cards(review)}</div></details>` : ""}`}
+    <p>Scores use applicable points only. Missing mandatory evidence or unconfirmed limits block a match regardless of score.</p>`;
+}
+
+function renderMockMatch(c, v) {
+  const esc = value => escapeHtml(String(value ?? "Unknown"));
+  const id = esc(c.id), selected = v.selected.includes(c.id);
+  const quote = c.evidence.map(e => `<blockquote>${esc(e.quote)}</blockquote>`).join("");
+  const fields = c.checks.map(t => `<div><dt>${esc(t.key)}</dt><dd>${esc(t.key === "rate" && t.actual ? "₹" + t.actual + "/mo" : t.actual || "Unknown")}${t.key === "availability" ? " · " + esc(c.confirmedAt || "Unconfirmed") : ""}${t.expected ? " · " + esc(t.state) : ""}</dd></div>`).join("");
+  return `<article class="cv-match ${c.eligible ? "" : "cv-gap"}">
+    <div class="cv-title"><div><h4>${esc(c.name)}</h4><p>${esc(c.role)}</p></div><strong>${c.score}<small>/100</small></strong></div>
+    <p>${esc(c.years)} total years · ${esc(c.relevantYears)} years in current specialty\${v.data.requirements.experienceSkill ? " · " + esc(c.skillYears) + " years in " + esc(v.data.requirements.experienceSkill) : ""}</p>
+    <p>Owner · ${esc(c.owner || "Unassigned")}</p>
+    <div class="cv-tags">${c.matched.map(s => `<span>${esc(s)}</span>`).join("")}${c.preferred.map(s => `<span>+ ${esc(s)}</span>`).join("")}</div>
+    ${c.gaps.length ? `<p class="cv-warning">${c.gaps.map(esc).join(" · ")}</p>` : ""}
+    <p><b>${esc(c.recommendation)}</b></p>
+    ${quote || "<p>No direct project evidence found for these requirements.</p>"}
+    <details data-cv-detail="${id}" ${v.compare || v.open.has(c.id) ? "open" : ""}><summary>Scoring, terms &amp; questions</summary>
+      <dl>${c.breakdown.map(b => `<div><dt>${esc(b.label)}</dt><dd>${b.max ? b.points + "/" + b.max : "N/A"}</dd></div>`).join("")}</dl>
+      <dl>${fields}</dl>${c.questions.map(q => `<p>${esc(q)}</p>`).join("")}</details>
+    <div class="cv-tools"><button class="tool-btn" data-action="cv-select" aria-pressed="${selected}" data-id="${id}" ${!selected && v.selected.length >= 3 ? "disabled" : ""}>${selected ? "Selected ✓" : "Compare"}</button>
+    ${c.hasCv ? `<button class="tool-btn" data-action="cv-download" data-id="${id}">Download CV</button>` : ""}</div></article>`;
+}
+
 function renderJdCandidateMatchWorkspace() {
+  if (ui.mockSearch) return renderMockSearch();
   const match = ui.jobs.jdMatch;
   const results = Array.isArray(match.results) ? match.results : [];
   const questionCandidates = results.filter((result) => String(result.id || result.candidateId || "")).slice(0, 10);
@@ -10684,8 +11268,7 @@ async function copySelectedCandidateResumeLink() {
   await copyTextToClipboard(resumeUrl, "Original CV download link copied.");
 }
 
-async function downloadSelectedCandidateResume() {
-  const candidate = buildSelectedCandidatePreview();
+async function downloadSelectedCandidateResume(candidate = buildSelectedCandidatePreview()) {
   if (!candidate?.id) return;
 
   const resumeUrl = getCandidateResumeDownloadUrl(candidate);
@@ -13044,7 +13627,7 @@ async function extractPdfTextFromFile(file) {
   }
 
   const data = await file.arrayBuffer();
-  const document = await window.pdfjsLib.getDocument({ data }).promise;
+  const document = await window.pdfjsLib.getDocument({ data, isEvalSupported: false }).promise;
   const pages = [];
 
   for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
@@ -14273,6 +14856,11 @@ async function onLoginSubmit(event) {
       throw new Error(payload?.error?.message || "Login failed. Check credentials and backend status.");
     }
 
+    ui.agents = null;
+    ui.mockSearch = null;
+    ui.mockIngestion = null;
+    ui.driveDiscoveryEnabled = false;
+    ui.drivePreview = { loading: false, folders: null, error: "" };
     auth.token = String(payload.token);
     auth.user = normalizeAuthUser(payload.user);
     auth.isChecking = false;
@@ -14349,6 +14937,11 @@ async function validateStoredSession() {
 
 async function logoutCurrentUser() {
   const token = auth.token;
+  ui.agents = null;
+  ui.mockSearch = null;
+  ui.mockIngestion = null;
+  ui.driveDiscoveryEnabled = false;
+  ui.drivePreview = { loading: false, folders: null, error: "" };
   resetMessagingSessionState();
   auth.token = "";
   auth.user = null;
@@ -14357,18 +14950,20 @@ async function logoutCurrentUser() {
   persistAuthState();
   render();
 
-  if (!token || !ui.api.connected) return;
+  if (!token) return;
 
   try {
-    await fetch(buildApiUrl(API_ROUTES.authLogout), {
+    const result = await fetch(buildApiUrl(API_ROUTES.authLogout), {
+      keepalive: true,
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: "application/json"
       }
     });
+    if (!result.ok && result.status !== 401) throw new Error("Sign-out unavailable");
   } catch {
-    // local logout has already completed
+    if (!auth.token) setLoginError("Signed out on this device. The server could not confirm sign-out. Contact your administrator if this device was shared.");
   }
 }
 
@@ -14470,12 +15065,19 @@ async function hydrateStateFromBackend(options = {}) {
       throw new Error(payload?.error?.message || `Bootstrap failed with HTTP ${response.status}`);
     }
 
+    ui.mockSearch = payload.features?.mockMatching === true ? (ui.mockSearch || newMockSearch()) : null;
+    const loadMockQueue = payload.features?.mockIngestion === true && !ui.mockIngestion;
+    ui.mockIngestion = payload.features?.mockIngestion === true ? (ui.mockIngestion || { rows: null }) : null;
+    ui.agents = ui.mockIngestion && ui.mockSearch ? (ui.agents || newAgentCentre()) : null;
+    ui.driveDiscoveryEnabled = payload.features?.driveDiscovery === true;
+    if (!ui.driveDiscoveryEnabled) ui.drivePreview = { loading: false, folders: null, error: "" };
     state = normalizeState(payload.data);
     ensureAuthenticatedUserInState();
     saveState(state);
     ui.bootstrapError = "";
     render({ preserveScroll: background });
     ui.bootstrapLoaded = true;
+    if (loadMockQueue) void runMockIngestion("refresh");
   } catch (error) {
     if (!background || !ui.bootstrapLoaded) {
       ui.bootstrapLoaded = false;
@@ -14507,7 +15109,7 @@ async function refreshSharedStateFromBackendIfIdle() {
     ui.backendSyncTimerId ||
     hasFinanceEditDrafts() ||
     hasFinanceWorkdayDrafts() ||
-    document.activeElement?.matches("[data-finance-field], [data-finance-workdays]")
+    document.activeElement?.matches("[data-finance-field], [data-finance-workdays], .cv-search *, .agents *")
   ) {
     return false;
   }

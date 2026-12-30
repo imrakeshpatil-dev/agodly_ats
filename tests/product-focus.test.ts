@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -30,14 +31,17 @@ test("AI shortlisting is available from the job workflow, not standalone navigat
   assert.match(browser, /Best-fit candidates for/);
 });
 
-test("the browser shell uses verified external parsing libraries and strict security headers", async () => {
+test("the browser shell uses verified parsing libraries and strict security headers", async () => {
   const [page, config] = await Promise.all([
     readFile(path.join(root, "app/page.tsx"), "utf8"),
     readFile(path.join(root, "next.config.ts"), "utf8")
   ]);
 
   assert.match(page, /integrity="sha384-uLiAv4VcjM5H2Jsqzl8EajEaxPugj1CIzQaCjQ8c5\/\/vC\+elhxO5pZfXGxoLQi1W"/);
-  assert.match(page, /integrity="sha384-nFoSjZIoH3CCp8W639jJyQkuPHinJ2NHe7on1xvlUA7SuGfJAfvMldrsoAVm6ECz"/);
+  const parser = await readFile(path.join(root, "node_modules/mammoth/mammoth.browser.min.js"));
+  const integrity = createHash("sha384").update(parser).digest("base64");
+  assert.ok(page.includes('src="/mammoth-script"'));
+  assert.ok(page.includes('integrity="sha384-' + integrity + '"'));
   assert.match(config, /"form-action 'self'"/);
   assert.match(config, /"upgrade-insecure-requests"/);
   assert.match(config, /Strict-Transport-Security/);

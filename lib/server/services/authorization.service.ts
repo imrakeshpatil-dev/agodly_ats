@@ -29,7 +29,10 @@ class AuthorizationService {
   private readonly auditStateKey = "authorization-audit-v1";
 
   async createContext(user: AuthUser): Promise<AuthorizationContext> {
-    const users = await appStateStoreService.getUsers();
+    return this.contextFromUsers(user, await appStateStoreService.getUsers());
+  }
+
+  contextFromUsers(user: AuthUser, users: AtsRecord[]): AuthorizationContext {
     const ownAliases = new Set([normalize(user.id), normalize(user.name), normalize(user.email)].filter(Boolean));
     const visibleUserIds = new Set<string>([normalize(user.id)]);
     const visibleAliases = new Set<string>(ownAliases);

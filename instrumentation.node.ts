@@ -2,7 +2,6 @@
 // the Edge instrumentation bundle (which has no `fs`). Imported dynamically from
 // instrumentation.ts only when NEXT_RUNTIME === "nodejs".
 import { getFatalConfigErrors } from "./lib/server/config/env";
-import { authService } from "./lib/server/services/auth.service";
 import { logger } from "./lib/server/utils/logger";
 
 export async function init(): Promise<void> {
@@ -15,7 +14,6 @@ export async function init(): Promise<void> {
     process.exit(1);
   }
 
-  await authService.loadRevokedTokens();
   logger.info("Agodly ATS instrumentation initialized", {
     environment: process.env.NODE_ENV ?? "development"
   });

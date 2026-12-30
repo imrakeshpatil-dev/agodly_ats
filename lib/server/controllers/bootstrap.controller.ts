@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 
+import { mockIngestionEnabled } from "../services/ingestion/mock-config";
 import { AppError } from "../middleware/error.middleware";
 import { canSyncAppState, scopeAppStatePayloadForRole } from "../services/app-state-access.service";
 import { appStateStoreService } from "../services/app-state-store.service";
@@ -20,6 +21,13 @@ export const getBootstrapState = async (req: Request, res: Response): Promise<vo
 
   res.status(200).json({
     success: true,
+    features: {
+      mockMatching: mockIngestionEnabled() && authUser.id !== "usr-admin" &&
+        ["CEO", "Managing Director", "Recruiter", "TA Manager"].includes(authUser.role),
+      mockIngestion: mockIngestionEnabled() && authUser.id !== "usr-admin" && ["CEO", "Managing Director"].includes(authUser.role),
+      driveDiscovery: process.env.GOOGLE_DRIVE_DISCOVERY_ENABLED === "true" &&
+        authUser.id !== "usr-admin" && ["CEO", "Managing Director"].includes(authUser.role)
+    },
     data
   });
 };
