@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Google Drive Privacy Policy | Agodly ATS</title>
+<style>
+:root { color-scheme: light; }
+body { margin: 0; color: #172437; background: #f7f9fc; font: 1rem/1.65 system-ui, sans-serif; }
+main { max-width: 45rem; margin: 0 auto; padding: clamp(1.25rem, 5vw, 4rem); }
+h1, h2 { line-height: 1.25; }
+h2 { margin-top: 1.8rem; }
+a { color: #094f86; }
+</style>
+</head>
+<body>
+<main>
+<h1>Agodly ATS Google Drive Privacy Policy</h1>
+<p>Effective 31 December 2026</p>
+<p>Agodly Infotech LLP operates Agodly ATS to manage recruitment records, candidate profiles and the recruitment pipeline. This policy explains how the ATS uses Google Drive to preserve original CVs and recover them when needed.</p>
+<h2>What the ATS accesses</h2>
+<p>The CV repository owner connects a Google account and selects the private folder used for CV backup. The ATS uses the Google Drive <code>drive.file</code> permission. For this integration, it uses that permission to check the selected folder&#x27;s identity, ownership, sharing and write access, create backup files in that folder, verify that the files were stored correctly, and retrieve those files for authorised recovery.</p>
+<p>The ATS stores the selected folder identifier and an OAuth refresh credential on the server. The refresh credential lets the backup service continue operating without asking the owner to sign in for each upload. The integration does not request access to Gmail, Calendar, Google Sheets or other Drive folders.</p>
+<h2>How CVs are used and stored</h2>
+<p>Original CVs may contain candidate names, contact details, employment and education histories, skills, and other information supplied in the document. When a CV is uploaded to the ATS, the backup service temporarily holds the original on the ATS server until it verifies a copy in the connected Drive folder. It records the file identifier, checksum and backup status so it can check the copy, retry interrupted uploads and recover the original.</p>
+<p>Google Drive stores the backup copy. The ATS keeps candidate profiles, recruitment records and the links needed to recover originals. The Drive integration uses files read from the repository for authorised recovery. Agodly ATS also processes CVs submitted directly to the ATS for recruitment, including extracting candidate details and helping recruiters match candidates to roles.</p>
+<h2>Who can access the data</h2>
+<p>The repository must be private and owned by the connected account. Google provides the storage service. Access to original CVs through the ATS is governed by ATS roles and candidate access permissions. Recruiters use their ATS accounts to upload CVs and access profiles they are permitted to view. They do not need separate access to the repository.</p>
+<h2>Retention, removal and disconnecting</h2>
+<p>The ATS clears the temporary backup copy after verifying the Drive copy. Removing a candidate from the ATS does not automatically remove that candidate&#x27;s backup in Drive. To request access, correction or removal, contact Agodly so it can review the relevant ATS record and Drive copy. Any retention needed for an applicable obligation will be considered as part of that review.</p>
+<p>The repository owner can revoke Agodly ATS&#x27;s Google access from their Google Account. Revocation prevents future Drive backups and recovery through the integration. Existing copies remain in Drive until removed by the repository owner.</p>
+<h2>Contact</h2>
+<p>For questions about this policy or requests concerning candidate data, contact Agodly Infotech LLP at <a href="mailto:biz@agodly.com">biz@agodly.com</a>.</p>
+</main>
+</body>
+</html>
