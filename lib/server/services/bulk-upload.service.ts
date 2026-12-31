@@ -1,3 +1,6 @@
+import { interpret } from "./intake/extract";
+import { randomUUID } from "node:crypto";
+import { bindOriginal } from "./drive/cv-backup";
 import { promises as fs } from "fs";
 import path from "path";
 
@@ -14,7 +17,7 @@ export class BulkUploadService {
   async processFiles(
     files: Express.Multer.File[],
     actor: BulkUploadActor,
-    options: { previewOnly?: boolean } = {}
+    options: { previewOnly?: boolean; historical?: boolean } = {}
   ): Promise<BulkUploadResponse> {
     const summary: BulkUploadResponse["summary"] = {
       totalFiles: files.length,
@@ -42,7 +45,15 @@ export class BulkUploadService {
         } else if (extension === "xlsx") {
           parsedCandidates = await cvParserService.parseSpreadsheet(file.buffer, file.originalname);
         } else if (["pdf", "doc", "docx"].includes(extension)) {
-          parsedCandidates = [await cvParserService.parseResumeFile(file.buffer, extension, file.originalname)];
+          if (options.historical) {
+            const result = await interpret(file.buffer,file.originalname);
+            if (result.problems.length) throw new Error("Original queued for backup. " + result.problems.join(" "));
+            parsedCandidates=[{ ...result.input, source:"Historical CV", parsedData:{
+              ...result.input.parsedData, availabilityVerified:false, originalOwnerUserId:actor.id
+            } }];
+          } else {
+            parsedCandidates = [await cvParserService.parseResumeFile(file.buffer, extension, file.originalname)];
+          }
         } else {
           throw new Error("Unsupported file format");
         }
@@ -115,6 +126,11 @@ export class BulkUploadService {
             continue;
           }
 
+          if (originalResume) {
+            const stored = originalResume;
+            originalResume = null; // committed candidate owns it even if the secondary lookup fails
+            await bindOriginal(uniqueResult.candidate.id,stored.storedFileName,file.buffer);
+          }
           addedCandidates.push(uniqueResult.candidate);
           addedForFile += 1;
           summary.addedCandidates += 1;
@@ -177,7 +193,7 @@ export class BulkUploadService {
     extension: string
   ): Promise<StoredResume> {
     await fs.mkdir(this.resumeDir, { recursive: true });
-    const storedFileName = `${Date.now()}-${sanitizeFileName(file.originalname || `resume.${extension}`)}`;
+    const storedFileName = `${Date.now()}-${randomUUID()}-${sanitizeFileName(file.originalname || `resume.${extension}`)}`;
     const storedPath = path.resolve(this.resumeDir, storedFileName);
     await fs.writeFile(storedPath, file.buffer);
 

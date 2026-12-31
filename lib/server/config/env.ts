@@ -9,6 +9,9 @@ const dotenvResult = dotenv.config();
 // leaving unrelated process-manager settings (such as PORT) untouched.
 if ((process.env.NODE_ENV ?? dotenvResult.parsed?.NODE_ENV) === "production" && dotenvResult.parsed) {
   for (const key of [
+    "AGODLY_CV_DRIVE_ENABLED",
+    "AGODLY_CV_DRIVE_FOLDER_ID",
+    "AGODLY_CV_DRIVE_GRANT_PATH",
     "AI_PROVIDER",
     "OPENAI_API_KEY",
     "OPENAI_MODEL",

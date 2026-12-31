@@ -108,6 +108,10 @@ export class CvParserService {
     return cleanResumeText(raw);
   }
 
+  parseIntakeText(text: string) {
+    return this.extractCandidateFromText(text, "", true);
+  }
+
   async parseEvidenceOnly(buffer: Buffer, extension: "pdf" | "docx"): Promise<CandidateInput> {
     const text = await this.readLocalDocument(buffer, extension);
     if (text.length < 60 || text.length > 40000) throw new Error("CV needs manual review");

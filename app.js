@@ -385,6 +385,10 @@ const ui = {
   agents: null,
   mockIngestion: null,
   mockSearch: null,
+  intake: null,
+  cvFolder: null,
+  driveBackup: false,
+  driveCounts: null,
   driveDiscoveryEnabled: false,
   drivePreview: { loading: false, folders: null, error: "" },
   aiMatch: {
@@ -775,6 +779,8 @@ function onSectionClick(event) {
   if (!actionNode) return;
 
   const action = actionNode.dataset.action;
+  if (action.startsWith("repository-")) return repositoryAction(action.slice(11));
+  if (action.startsWith("folder-")) return recruiterFolderAction(action.slice(7));
   if (action.startsWith("agent-")) return agentAction(action.slice(6), actionNode);
   if (ui.mockSearch && action.startsWith("cv-")) return mockSearchAction(action.slice(3), actionNode);
 
@@ -1506,6 +1512,18 @@ function onSectionClick(event) {
 }
 
 function onSectionChange(event) {
+  if (event.target.matches("#recruiterFolder")) return previewRecruiterFolder(event.target.files);
+  if (event.target.matches("[data-folder-file]") && ui.cvFolder && !ui.cvFolder.batch) {
+    const i=Number(event.target.dataset.folderFile);
+    if (event.target.checked) ui.cvFolder.excluded.delete(i);
+    else ui.cvFolder.excluded.add(i);
+    const container=event.target.closest(".folder-files");
+    const top=container.scrollTop;
+    renderSection();
+    const replacement=document.querySelector(".folder-files");
+    if (replacement) replacement.scrollTop=top;
+    return;
+  }
   if (ui.agents && event.target.matches("[data-agent-filter]")) {
     const field = event.target.dataset.agentFilter;
     if (["uploader", "status", "group", "attention"].includes(field)) ui.agents[field] = event.target.value;
@@ -6670,6 +6688,113 @@ function renderInterviewsSection() {
   `;
 }
 
+function previewRecruiterFolder(fileList) {
+  const selected = Array.from(fileList || []);
+  const files = [], skipped = [];
+  for (const file of selected) {
+    const relative = file.webkitRelativePath || file.name;
+    const reason = relative.split("/").some(part=>part.startsWith(".") || part.startsWith("~$")) ? "Hidden or temporary file" :
+      /\.(csv|xlsx?|xlsm)$/i.test(file.name) ? "Spreadsheet · reconcile separately" :
+      !/\.(pdf|docx?)$/i.test(file.name) ? "Unsupported format" :
+      !file.size || file.size > 10485760 ? "Empty or over 10 MB" : "";
+    if (reason) skipped.push({name:file.name,reason});
+    else files.push(file);
+  }
+  if (!selected.length || !auth.token || ui.cvFolder?.running) return;
+  ui.cvFolder = {files, skipped, excluded:new Set(), offset:0, id:crypto.randomUUID(), user:auth.user?.id, message:""};
+  renderSection();
+}
+
+async function repositoryAction(action) {
+  if (!ui.driveCounts || !canCurrentUserAccessExecutiveFinance() || ui.repository?.busy) return;
+  const view=ui.repository ||= {};
+  const token=auth.token;
+  if (action==="backup" && !view.plan?.fingerprint) return;
+  view.busy=true;
+  view.error="";
+  renderSection();
+  try {
+    const response=await fetch(buildApiUrl("/api/bulk-upload/repository"),{method:"POST",headers:getAuthHeaders({"Content-Type":"application/json"}),
+      body:JSON.stringify({action,fingerprint:view.plan?.fingerprint})});
+    const result=await response.json();
+    if (!response.ok || !result.success) throw Error(result.error?.message || "Preview again before backing up.");
+    view.plan=result.plan;
+    if(result.plan.queued && auth.token===token) await hydrateStateFromBackend({background:true});
+  } catch (err) { view.error=err.message; view.plan=null; }
+  finally { view.busy=false; if(auth.token===token && ui.activeSection==="bulk-upload") renderSection(); }
+}
+
+function renderRepositoryCounts(counts) {
+  const view=ui.repository || {}, plan=view.plan;
+  return `<div class="intake-tools"><strong>Drive backup</strong> ${counts.verified} verified · ${counts.pending} pending · ${counts.attention} awaiting retry
+    <button class="tool-btn" data-action="repository-preview" ${view.busy?"disabled":""}>${view.busy?"Checking…":"Preview existing ATS CVs"}</button>
+    ${plan ? `<p>${plan.versions} readable versions · ${plan.distinct} distinct files · ${plan.missing} profiles without CVs · ${plan.unreadable} unavailable files.
+      ${plan.queued?"Backup queued. Existing profiles are unchanged.": "Only active, undeleted profiles are included."}</p>
+      ${plan.distinct && !plan.queued ? '<button class="tool-btn" data-action="repository-backup" '+(view.busy?'disabled':'')+'>Back up these originals</button>' : ""}` : ""}
+    ${view.error ? `<p role="alert">${escapeHtml(view.error)}</p>` : ""}</div>`;
+}
+
+function renderRecruiterFolder() {
+  if (!ui.driveBackup) return "";
+  const v = ui.cvFolder;
+  const n = v ? v.files.length - v.excluded.size : 0;
+  const counts = ui.driveCounts;
+  return `<section class="cv-folder">
+    <div class="intake-tools"><h3>Import older CVs</h3>
+      <input type="file" id="recruiterFolder" webkitdirectory multiple hidden>
+      <button class="tool-btn" data-action="folder-choose" ${v?.running ? "disabled" : ""}>Choose a folder</button></div>
+    <p class="panel-subtitle">Choose your CV folder on this computer. Review the files before uploading. Spreadsheets stay separate.</p>
+    ${counts ? renderRepositoryCounts(counts) : ""}
+    ${v ? `<p>Uploading as <strong>${escapeHtml(auth.user?.name || "")}</strong> · ${n} selected · ${v.skipped.length} skipped · ${v.excluded.size} excluded</p>
+    ${!v.batch ? `<details open><summary>Check the selection</summary><div class="folder-files">
+      ${v.files.map((f,i)=>`<label><input type="checkbox" data-folder-file="${i}" ${v.excluded.has(i)?"":"checked"}> ${escapeHtml(f.webkitRelativePath || f.name)}</label>`).join("")}
+      ${v.skipped.map(f=>`<small>${escapeHtml(f.name)} · ${f.reason}</small>`).join("")}</div></details>` : ""}
+    <div class="intake-actions">
+    ${!v.done ? `<button class="tool-btn primary" data-action="folder-start" ${!n || v.running || ui.bulkUpload.isProcessing?"disabled":""}>${v.running ? "Saving…" : v.batch ? "Resume upload" : "Upload selected CVs"}</button>` : ""}
+    <button class="tool-btn" data-action="folder-clear" ${v.running?"disabled":""}>${v.done ? "Done" : "Cancel"}</button></div>
+    ${v.results?.length ? `<details><summary>Upload results · ${v.results.filter(r=>r.status!=="Completed").length} exceptions</summary><div class="folder-files">${v.results.map(r=>`<small>${escapeHtml(r.fileName)} · ${escapeHtml(r.status)} · ${escapeHtml(r.message)}</small>`).join("")}</div></details>` : ""}
+    <p role="status">${escapeHtml(v.message || "Only select CVs you are authorised to store. Nothing has been sent yet.")}</p>` : ""}
+  </section>`;
+}
+
+async function recruiterFolderAction(action) {
+  const v = ui.cvFolder;
+  if (v?.running || !auth.token || (!ui.driveBackup)) return;
+  if (action === "choose") return document.getElementById("recruiterFolder")?.click();
+  if (action === "clear") { ui.cvFolder=null; return renderSection(); }
+  if (action !== "start" || !v || v.done || v.user !== auth.user?.id || ui.bulkUpload.isProcessing) return;
+  const session = auth.token;
+  v.batch ||= v.files.filter((_,i)=>!v.excluded.has(i));
+  if (!v.batch.length) return;
+  v.running = true;
+  const current=()=>v===ui.cvFolder && auth.token===session;
+  const repaint=()=>{if(current() && ui.activeSection==="bulk-upload") renderSection();};
+  try {
+    while (current() && v.offset < v.batch.length) {
+      v.message = v.offset+" of "+v.batch.length+" received. Keep this tab open.";
+      repaint();
+      const group=v.batch.slice(v.offset,v.offset+5);
+      const payload=await requestBulkUploadBackend(group,{batch:v.id+"-"+v.offset,source:"historical"});
+      if (!current()) return;
+      if (payload.ids?.length !== group.length && payload.staged !== group.length) throw Error();
+      if (Array.isArray(payload.results)) {
+        v.results=[...(v.results || []), ...payload.results];
+      }
+      v.offset+=group.length;
+    }
+    if (!current()) return;
+    v.done=true;
+    v.message=v.offset+(v.offset===1?" original received. ":" originals received. ")+"Drive verification continues in the background. Check upload results for exceptions.";
+    await hydrateStateFromBackend({background:true});
+  } catch {
+    v.message=v.offset+" files confirmed. Resume to retry the remaining files.";
+  } finally {
+    v.running=false;
+    if (current() && pilot) await refreshIntake(pilot);
+    repaint();
+  }
+}
+
 function renderBulkUploadSection() {
   const summary = state.bulkUpload;
   const results = Array.isArray(summary?.results) ? summary.results : [];
@@ -6700,6 +6825,7 @@ function renderBulkUploadSection() {
       <input id="bulkUploadSpreadsheetInput" type="file" accept=".csv,.xlsx" multiple hidden />
     </section>
 
+    ${renderRecruiterFolder()}
     ${renderBulkImportPreview()}
 
     <section class="panel bulk-upload-layout">
@@ -13004,6 +13130,7 @@ async function loadJobAudit(jobId) {
 }
 
 async function handleBulkUploadFiles(fileList) {
+  if (ui.cvFolder?.running) return;
   const files = Array.from(fileList || []);
   if (!files.length || ui.bulkUpload.isProcessing) return;
 
@@ -13066,8 +13193,10 @@ async function handleBulkUploadFiles(fileList) {
 async function requestBulkUploadBackend(files, options = {}) {
   const formData = new FormData();
   files.forEach((file) => {
-    formData.append("files", file);
+    formData.append("files", file, file.name);
   });
+  if (options.source) formData.append("source",options.source);
+  if (options.batch) formData.append("batch",options.batch);
   if (options.previewOnly) formData.append("previewOnly", "true");
 
   const response = await fetch(buildApiUrl(API_ROUTES.parseBulkUpload), {
@@ -14858,6 +14987,7 @@ async function onLoginSubmit(event) {
 
     ui.agents = null;
     ui.mockSearch = null;
+    ui.cvFolder = null; ui.repository = null; ui.driveBackup = false; ui.driveCounts = null;
     ui.mockIngestion = null;
     ui.driveDiscoveryEnabled = false;
     ui.drivePreview = { loading: false, folders: null, error: "" };
@@ -14939,6 +15069,7 @@ async function logoutCurrentUser() {
   const token = auth.token;
   ui.agents = null;
   ui.mockSearch = null;
+  ui.cvFolder = null; ui.repository = null; ui.driveBackup = false; ui.driveCounts = null;
   ui.mockIngestion = null;
   ui.driveDiscoveryEnabled = false;
   ui.drivePreview = { loading: false, folders: null, error: "" };
@@ -15065,6 +15196,8 @@ async function hydrateStateFromBackend(options = {}) {
       throw new Error(payload?.error?.message || `Bootstrap failed with HTTP ${response.status}`);
     }
 
+    ui.driveBackup = payload.features?.driveBackup === true;
+    ui.driveCounts = payload.features?.driveCounts || null;
     ui.mockSearch = payload.features?.mockMatching === true ? (ui.mockSearch || newMockSearch()) : null;
     const loadMockQueue = payload.features?.mockIngestion === true && !ui.mockIngestion;
     ui.mockIngestion = payload.features?.mockIngestion === true ? (ui.mockIngestion || { rows: null }) : null;

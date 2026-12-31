@@ -146,11 +146,12 @@ jobs:
         uses: appleboy/ssh-action@v1.2.0
         env:
           DEPLOY_OPENAI_API_KEY: ${{ secrets.DEPLOY_OPENAI_API_KEY }}
+          ATS_CV_DRIVE_PRODUCTION_GRANT: ${{ secrets.ATS_CV_DRIVE_PRODUCTION_GRANT }}
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
           key: ${{ secrets.SSH_KEY }}
-          envs: DEPLOY_OPENAI_API_KEY
+          envs: DEPLOY_OPENAI_API_KEY,ATS_CV_DRIVE_PRODUCTION_GRANT
           script_stop: true
           script: |
             set -e
@@ -170,6 +171,10 @@ jobs:
             npm run build
             echo ">> Applying database migrations..."
             npm run prisma:migrate:deploy
+            if [ -n "${ATS_CV_DRIVE_PRODUCTION_GRANT:-}" ]; then
+              node_modules/.bin/tsx scripts/install-production-drive.ts
+            fi
+            unset ATS_CV_DRIVE_PRODUCTION_GRANT
             echo ">> Restarting only agodly-ats..."
             pm2 restart agodly-ats
             pm2 save

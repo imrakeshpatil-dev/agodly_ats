@@ -14,6 +14,11 @@ export async function init(): Promise<void> {
     process.exit(1);
   }
 
+  if (process.env.AGODLY_CV_DRIVE_ENABLED === "true" && process.env.AGODLY_MOCK_INGESTION !== "true") {
+    const { wakeBackup } = await import("./lib/server/services/drive/cv-backup");
+    wakeBackup();
+    setInterval(wakeBackup,60000).unref();
+  }
   logger.info("Agodly ATS instrumentation initialized", {
     environment: process.env.NODE_ENV ?? "development"
   });

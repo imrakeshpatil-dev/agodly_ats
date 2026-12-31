@@ -1,3 +1,4 @@
+import { backupUploads } from "../services/drive/cv-backup";
 import { Request, Response } from "express";
 
 import { AppError } from "../middleware/error.middleware";
@@ -17,6 +18,7 @@ export const processResume = async (req: Request, res: Response): Promise<void> 
     throw new AppError("Viewer access is read-only and cannot upload candidates", 403);
   }
 
+  await backupUploads(authUser,[file],"single");
   const result = await resumeProcessingService.processUploadedResume(file, {
     id: authUser.id,
     name: authUser.name,

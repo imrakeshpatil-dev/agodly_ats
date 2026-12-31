@@ -142,3 +142,9 @@ dist
 data/
 backend/data/
 .vercel
+
+# Local Google OAuth setup files never belong in source control.
+client_secret*.json
+cv-drive-grant*.json
+google-web-client.json
+picker-key.txt

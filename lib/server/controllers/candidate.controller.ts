@@ -1,3 +1,5 @@
+import { mirrorEnabled } from "../services/drive/personal-vault";
+import { backupUploads, bindOriginal, restoreOriginal } from "../services/drive/cv-backup";
 import { Request, Response } from "express";
 import { promises as fs } from "fs";
 import path from "path";
@@ -128,6 +130,13 @@ export const createCandidate = async (req: Request, res: Response): Promise<void
     source: toOptionalString(body.source) || "Manual Entry"
   };
 
+  if (mirrorEnabled()) {
+    // Only server-side upload handlers may associate a file with a profile.
+    candidateInput.resumeUrl = "";
+    const data = candidateInput.parsedData || {};
+    data.origin = "MANUAL_ENTRY";
+    for (const field of ["originalResume","resumeVersions","originalOwnerUserId","cvChecksum"]) delete data[field];
+  }
   if (!candidateInput.name.trim()) {
     throw new AppError("Candidate name is required", 400);
   }
@@ -204,6 +213,15 @@ export const downloadCandidateResume = async (req: Request, res: Response): Prom
   try {
     await fs.access(absolutePath);
   } catch {
+    const recovered = await restoreOriginal(candidate.id,path.basename(absolutePath));
+    if (recovered) {
+      res.setHeader("Cache-Control","private, no-store");
+      res.setHeader("Content-Type","application/octet-stream");
+      res.setHeader("X-Content-Type-Options","nosniff");
+      res.setHeader("Content-Disposition","attachment; filename*=UTF-8''" + encodeURIComponent(getOriginalResumeFileName(candidate)).replace(/'/g,"%27"));
+      res.send(recovered);
+      return;
+    }
     throw new AppError("Stored resume file was not found", 404);
   }
 
@@ -222,11 +240,13 @@ export const attachCandidateResume = async (req: Request, res: Response): Promis
   const candidate = await getCandidateOrDeny(req, context, candidateId, "candidate-resume-upload");
   await assertCanMutateCandidate(req, candidate);
 
+  await backupUploads(authUser,[file],"profile",undefined,candidate.id);
   const patch = await candidateResumeService.storeAndBuildPatch(candidate, file, {
     id: authUser.id,
     name: authUser.name,
     email: authUser.email
   });
+  if (patch.resumeUrl) await bindOriginal(candidate.id,path.basename(patch.resumeUrl),file.buffer);
   const updated = await candidateStoreService.updateCandidateProfile(candidateId, patch);
 
   res.status(200).json({ success: true, candidate: updated });
@@ -326,6 +346,38 @@ export const updateCandidateProfile = async (req: Request, res: Response): Promi
     await assertDeploymentClient(patch.parsedData ?? existingCandidate.parsedData);
   }
   const authUser = (req as Partial<AuthenticatedRequest>).authUser;
+  if (mirrorEnabled()) {
+    delete patch.resumeUrl;
+    if (patch.parsedData) {
+      for (const field of ["originalResume","resumeVersions","originalOwnerUserId","cvChecksum"]) {
+        delete patch.parsedData[field];
+        if (existingCandidate.parsedData?.[field] !== undefined) patch.parsedData[field] = existingCandidate.parsedData[field];
+      }
+    }
+  }
+  if (mirrorEnabled() && authUser && existingCandidate.parsedData?.originalOwnerUserId) {
+    const meta = existingCandidate.parsedData;
+    if (patch.ownerUserId !== undefined && patch.ownerUserId !== existingCandidate.ownerUserId) {
+      throw new AppError("Sourcing ownership is permanent. Change the assignment instead.", 409);
+    }
+    delete patch.resumeUrl;
+    const updated = { ...meta, ...patch.parsedData };
+    for (const field of ["originalOwnerUserId","originalResume","resumeText","resumeVersions","sourcingEvents","cvChecksum","assignmentHistory","fieldEvidence","legacySource"]) {
+      updated[field] = meta[field];
+    }
+    const at = new Date().toISOString();
+    if (patch.assignedRecruiterId !== undefined && patch.assignedRecruiterId !== existingCandidate.assignedRecruiterId) {
+      updated.assignmentHistory = [...(Array.isArray(meta.assignmentHistory) ? meta.assignmentHistory : []),
+        { by:authUser.id, from:existingCandidate.assignedRecruiterId, to:patch.assignedRecruiterId, at }];
+    }
+    const evidence = { ...meta.fieldEvidence as Record<string,unknown> };
+    for (const field of ["name","email","phone","skills","experienceYears","currentRole","location","education","currentCompany"] as const) {
+      if (patch[field] !== undefined && JSON.stringify(patch[field]) !== JSON.stringify(existingCandidate[field])) {
+        evidence[field] = { by:authUser.id, source:"Recruiter", verified:true, value:patch[field], at };
+      }
+    }
+    patch.parsedData = { ...updated, fieldEvidence:evidence };
+  }
   const targetOwnerId = patch.assignedRecruiterId ?? patch.ownerUserId;
   const changesOwnership =
     (patch.ownerUserId !== undefined && normalizeIdentity(patch.ownerUserId) !== normalizeIdentity(existingCandidate.ownerUserId)) ||

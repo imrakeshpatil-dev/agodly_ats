@@ -1,3 +1,5 @@
+import { backupUploads } from "../services/drive/cv-backup";
+import { mirrorEnabled } from "../services/drive/personal-vault";
 import { Request, Response } from "express";
 
 import { AppError } from "../middleware/error.middleware";
@@ -21,11 +23,16 @@ export const parseBulkUpload = async (req: Request, res: Response): Promise<void
   }
   const previewOnly = String((req.body as { previewOnly?: unknown } | undefined)?.previewOnly || "") === "true";
 
+  const historical = req.body?.source === "historical";
+  if (historical && (!mirrorEnabled() || files.some(f => !/\.(pdf|docx?)$/i.test(f.originalname)))) {
+    throw new AppError("Choose CV files only after connecting the repository.",400);
+  }
+  const staged = previewOnly ? 0 : await backupUploads(authUser,files,historical ? "historical" : "bulk",String(req.body?.batch || ""));
   const response = await bulkUploadService.processFiles(files, {
     id: authUser.id,
     name: authUser.name,
     email: authUser.email
-  }, { previewOnly });
+  }, { previewOnly, historical });
   const safeResponse = isFounderRole(authUser.role)
     ? response
     : {
@@ -54,6 +61,7 @@ export const parseBulkUpload = async (req: Request, res: Response): Promise<void
 
   res.status(200).json({
     success: true,
-    ...safeResponse
+    ...safeResponse,
+    staged
   });
 };

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { bindOriginal } from "./drive/cv-backup";
 import { promises as fs } from "fs";
 import path from "path";
 
@@ -35,7 +37,7 @@ class ResumeProcessingService {
 
     await fs.mkdir(this.resumeDir, { recursive: true });
 
-    const storedFileName = `${Date.now()}-${sanitizeFileName(file.originalname || "resume")}`;
+    const storedFileName = `${Date.now()}-${randomUUID()}-${sanitizeFileName(file.originalname || "resume")}`;
     const storedPath = path.resolve(this.resumeDir, storedFileName);
     await fs.writeFile(storedPath, file.buffer);
 
@@ -75,6 +77,7 @@ class ResumeProcessingService {
       source: "Resume Upload"
     }, actor, uploadedAt));
 
+    await bindOriginal(pendingCandidate.id,storedFileName,file.buffer);
     void this.runAsyncParsing(
       pendingCandidate.id,
       storedPath,

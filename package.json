@@ -4,6 +4,7 @@
   "private": true,
   "description": "Agodly ATS — single Next.js app (frontend + API + SQLite/Prisma)",
   "scripts": {
+    "drive:connect": "tsx scripts/connect-cv-drive.ts",
     "predev": "npm run prisma:generate && npm run prisma:migrate:deploy",
     "dev": "next dev --webpack",
     "demo:agents": "tsx scripts/mock-ingestion.ts --agents",
