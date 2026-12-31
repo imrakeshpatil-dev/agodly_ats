@@ -387,6 +387,7 @@ const ui = {
   mockSearch: null,
   intake: null,
   cvFolder: null,
+  missingCVs: null,
   driveBackup: false,
   driveCounts: null,
   driveDiscoveryEnabled: false,
@@ -779,6 +780,12 @@ function onSectionClick(event) {
   if (!actionNode) return;
 
   const action = actionNode.dataset.action;
+  if (action === "missing-cv-refresh") return void loadMissingCVs();
+  if (action === "missing-cv-attach") return void attachMissingCandidateCV();
+  if (action === "missing-cv-cancel") {
+    if (ui.missingCVs && !ui.missingCVs.saving) ui.missingCVs.selection = null;
+    return renderSection();
+  }
   if (action.startsWith("repository-")) return repositoryAction(action.slice(11));
   if (action.startsWith("folder-")) return recruiterFolderAction(action.slice(7));
   if (action.startsWith("agent-")) return agentAction(action.slice(6), actionNode);
@@ -1512,6 +1519,21 @@ function onSectionClick(event) {
 }
 
 function onSectionChange(event) {
+  if (event.target.matches("[data-missing-cv-file]")) {
+    const queue = ui.missingCVs;
+    const candidate = queue?.rows?.find(row => row.id === event.target.dataset.missingCvFile);
+    const file = event.target.files?.[0];
+    if (!candidate || !file || queue.saving) return;
+    queue.error = "";
+    queue.message = "";
+    queue.selection = null;
+    if (!/\.(pdf|docx)$/i.test(file.name) || !file.size || file.size > 10 * 1024 * 1024) {
+      queue.error = "Choose a PDF or DOCX CV up to 10 MB.";
+    } else {
+      queue.selection = { candidate, file };
+    }
+    return renderSection();
+  }
   if (event.target.matches("#recruiterFolder")) return previewRecruiterFolder(event.target.files);
   if (event.target.matches("[data-folder-file]") && ui.cvFolder && !ui.cvFolder.batch) {
     const i=Number(event.target.dataset.folderFile);
@@ -2564,6 +2586,7 @@ function renderSection() {
   }
 
   if (section === "bulk-upload") {
+    if (ui.api.connected && ui.driveBackup && !ui.missingCVs) void loadMissingCVs();
     if (ui.api.connected) {
       void refreshPendingDuplicatesFromBackend();
     }
@@ -6688,6 +6711,94 @@ function renderInterviewsSection() {
   `;
 }
 
+async function loadMissingCVs() {
+  if (!ui.driveBackup || !ui.api.connected || !auth.token) return;
+  const queue = ui.missingCVs ||= { rows: null, error: "", message: "" };
+  if (queue.loading || queue.saving || queue.selection) return;
+  const session = auth.token;
+  queue.loading = true;
+  queue.error = "";
+  try {
+    const response = await fetch(buildApiUrl("/api/candidates/missing-cvs"), {
+      headers: getAuthHeaders({ Accept: "application/json" }),
+      cache: "no-store"
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.success || !Array.isArray(data.candidates)) {
+      throw new Error(data.error?.message || "Could not load the missing-CV list.");
+    }
+    if (auth.token === session && ui.missingCVs === queue) queue.rows = data.candidates;
+  } catch (error) {
+    queue.error = error.message;
+  } finally {
+    queue.loading = false;
+    if (auth.token === session && ui.missingCVs === queue && ui.activeSection === "bulk-upload") renderSection();
+  }
+}
+
+async function attachMissingCandidateCV() {
+  const queue = ui.missingCVs;
+  if (!queue?.selection || queue.saving || !auth.token || !ui.driveBackup) return;
+  const { candidate, file } = queue.selection;
+  const session = auth.token;
+  queue.saving = true;
+  queue.error = "";
+  renderSection();
+  try {
+    const form = new FormData();
+    form.append("resume", file, file.name);
+    form.append("missingOnly", "true");
+    const response = await fetch(buildApiUrl(API_ROUTES.candidateResume(candidate.id)), {
+      method: "PUT", headers: getAuthHeaders(), body: form
+    });
+    const data = await response.json().catch(() => ({}));
+    if (auth.token !== session || ui.missingCVs !== queue) return;
+    if (!response.ok || !data.success || data.attachment?.id !== candidate.id) {
+      if (response.status === 404 || response.status === 409) {
+        queue.selection = null;
+        queue.rows = queue.rows.filter(row => row.id !== candidate.id);
+      }
+      throw new Error(data.error?.message || "Could not attach the CV. Refresh your list and try again.");
+    }
+    queue.rows = queue.rows.filter(row => row.id !== candidate.id);
+    queue.selection = null;
+    queue.message = "CV attached to " + candidate.name + ". Google Drive backup queued." +
+      (data.attachment.parsingStatus === "FAILED" ? " Automatic extraction could not read the CV." : "");
+    await hydrateStateFromBackend({ background: true });
+  } catch (error) {
+    queue.error = error.message;
+  } finally {
+    queue.saving = false;
+    if (auth.token === session && ui.missingCVs === queue && ui.activeSection === "bulk-upload") renderSection();
+  }
+}
+
+function renderMissingCVQueue() {
+  if (!ui.driveBackup || !ui.api.connected) return "";
+  const queue = ui.missingCVs;
+  const rows = queue?.rows;
+  const selection = queue?.selection;
+  return `<section class="cv-folder" aria-labelledby="missing-cv-title">
+    <div class="intake-tools"><h3 id="missing-cv-title">My missing CVs${rows ? " (" + rows.length + ")" : ""}</h3>
+      <button type="button" class="tool-btn" data-action="missing-cv-refresh" ${queue?.loading || queue?.saving || selection ? "disabled" : ""}>Refresh list</button></div>
+    <p class="panel-subtitle">Choose a PDF or DOCX from your computer to attach to an existing profile.</p>
+    ${queue?.error ? `<p role="alert">${escapeHtml(queue.error)}</p>` : ""}
+    ${queue?.message ? `<p role="status">${escapeHtml(queue.message)}</p>` : ""}
+    ${selection ? `<p>Attach <strong>${escapeHtml(selection.file.name)}</strong> to <strong>${escapeHtml(selection.candidate.name)}</strong>?</p>
+      <div class="intake-tools">
+        <button type="button" class="tool-btn primary" data-action="missing-cv-attach" ${queue.saving ? "disabled" : ""}>${queue.saving ? "Attaching…" : "Confirm attachment"}</button>
+        <button type="button" class="tool-btn" data-action="missing-cv-cancel" ${queue.saving ? "disabled" : ""}>Cancel</button>
+      </div>` : ""}
+    ${rows?.length ? `<div class="missing-cv-list"><ul role="list">${rows.map(row => `<li>
+        <div><strong>${escapeHtml(row.name || "Unnamed candidate")}</strong>
+          <div class="panel-subtitle">${[row.currentRole, row.currentCompany, row.location].filter(Boolean).map(escapeHtml).join(" · ")}</div></div>
+        <label class="tool-btn candidate-upload-label ${selection ? "disabled" : ""}">
+          <input type="file" accept=".pdf,.docx" data-missing-cv-file="${escapeHtml(row.id)}"
+            aria-label="Choose CV for ${escapeHtml(row.name || "candidate")}" ${selection ? "disabled" : ""} />Choose CV
+        </label></li>`).join("")}</ul></div>` : `<p>${queue?.loading ? "Loading…" : rows ? "No profiles in your queue are missing a CV." : "Select Refresh list to try again."}</p>`}
+    </section>`;
+}
+
 function previewRecruiterFolder(fileList) {
   const selected = Array.from(fileList || []);
   const files = [], skipped = [];
@@ -6790,7 +6901,6 @@ async function recruiterFolderAction(action) {
     v.message=v.offset+" files confirmed. Resume to retry the remaining files.";
   } finally {
     v.running=false;
-    if (current() && pilot) await refreshIntake(pilot);
     repaint();
   }
 }
@@ -6825,6 +6935,7 @@ function renderBulkUploadSection() {
       <input id="bulkUploadSpreadsheetInput" type="file" accept=".csv,.xlsx" multiple hidden />
     </section>
 
+    ${renderMissingCVQueue()}
     ${renderRecruiterFolder()}
     ${renderBulkImportPreview()}
 
@@ -14987,7 +15098,7 @@ async function onLoginSubmit(event) {
 
     ui.agents = null;
     ui.mockSearch = null;
-    ui.cvFolder = null; ui.repository = null; ui.driveBackup = false; ui.driveCounts = null;
+    ui.missingCVs = null; ui.cvFolder = null; ui.repository = null; ui.driveBackup = false; ui.driveCounts = null;
     ui.mockIngestion = null;
     ui.driveDiscoveryEnabled = false;
     ui.drivePreview = { loading: false, folders: null, error: "" };
@@ -15069,7 +15180,7 @@ async function logoutCurrentUser() {
   const token = auth.token;
   ui.agents = null;
   ui.mockSearch = null;
-  ui.cvFolder = null; ui.repository = null; ui.driveBackup = false; ui.driveCounts = null;
+  ui.missingCVs = null; ui.cvFolder = null; ui.repository = null; ui.driveBackup = false; ui.driveCounts = null;
   ui.mockIngestion = null;
   ui.driveDiscoveryEnabled = false;
   ui.drivePreview = { loading: false, folders: null, error: "" };
@@ -15203,6 +15314,7 @@ async function hydrateStateFromBackend(options = {}) {
     ui.mockIngestion = payload.features?.mockIngestion === true ? (ui.mockIngestion || { rows: null }) : null;
     ui.agents = ui.mockIngestion && ui.mockSearch ? (ui.agents || newAgentCentre()) : null;
     ui.driveDiscoveryEnabled = payload.features?.driveDiscovery === true;
+    if (!ui.driveBackup) ui.missingCVs = null;
     if (!ui.driveDiscoveryEnabled) ui.drivePreview = { loading: false, folders: null, error: "" };
     state = normalizeState(payload.data);
     ensureAuthenticatedUserInState();
@@ -15242,7 +15354,7 @@ async function refreshSharedStateFromBackendIfIdle() {
     ui.backendSyncTimerId ||
     hasFinanceEditDrafts() ||
     hasFinanceWorkdayDrafts() ||
-    document.activeElement?.matches("[data-finance-field], [data-finance-workdays], .cv-search *, .agents *")
+    document.activeElement?.matches("[data-finance-field], [data-finance-workdays], .cv-search *, .agents *, .missing-cv-list *")
   ) {
     return false;
   }

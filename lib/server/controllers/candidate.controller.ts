@@ -11,6 +11,7 @@ import { isFounderRole } from "../services/auth.service";
 import { appStateStoreService } from "../services/app-state-store.service";
 import { authorizationService, type AuthorizationContext } from "../services/authorization.service";
 import { candidateStoreService } from "../services/candidate-store.service";
+import { attachMissingCV } from "../services/missing-cv.service";
 import { candidateResumeService } from "../services/candidate-resume.service";
 import { candidateDecisionAuditService } from "../services/candidate-decision-audit.service";
 import { bulkUploadService } from "../services/bulk-upload.service";
@@ -235,6 +236,12 @@ export const attachCandidateResume = async (req: Request, res: Response): Promis
   if (!candidateId) throw new AppError("Candidate id is required", 400);
   if (!file) throw new AppError("CV file is required", 400);
   if (!authUser) throw new AppError("Unauthorized", 401);
+
+  if (req.body?.missingOnly === "true") {
+    const attachment = await attachMissingCV(authUser, candidateId, file);
+    res.status(200).json({ success: true, attachment });
+    return;
+  }
 
   const context = await getAuthorizationContext(req);
   const candidate = await getCandidateOrDeny(req, context, candidateId, "candidate-resume-upload");

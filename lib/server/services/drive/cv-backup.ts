@@ -22,7 +22,7 @@ const save = async (db:DB,row:Item) => db.runtimeState.update({where:{key:object
 
 // Durably stage originals before any parser, duplicate check or candidate mutation.
 // Content is shared by hash. Sourcing events are separate and never assign ownership.
-export async function stageOriginals(user:AuthUser, files:FileInput[], source:Source, batch = "", candidateId?:string) {
+export async function stageOriginals(user:AuthUser, files:FileInput[], source:Source, batch = "", candidateId?:string, transaction?: DB) {
   const cvs = files.filter(f=>/\.(pdf|docx?)$/i.test(f.originalname));
   if (!mirrorEnabled() || !cvs.length) return [];
   if (!["Recruiter","TA Manager","CEO","Managing Director","Admin"].includes(user.role) ||
@@ -30,7 +30,7 @@ export async function stageOriginals(user:AuthUser, files:FileInput[], source:So
   if (cvs.length>100 || cvs.some(f=>!f.buffer.length || f.buffer.length>10485760)) throw new AppError("Check CV sizes",400);
   const folder = targetFolder();
   const request = batch && /^[\w-]{8,100}$/.test(batch) ? batch : randomUUID();
-  return prisma.$transaction(async db=>{
+  const stage = async (db: DB) => {
     if (await db.runtimeState.findUnique({where:{key:"mock-ingestion:sandbox"}})) throw new AppError("Live backup is disabled for sample data",403);
     const directory = (await db.runtimeState.findUnique({where:{key:"app-state"}}))?.value as {users?:Record<string,unknown>[]};
     const actors = (directory?.users || []).filter(u=>u.id===user.id);
@@ -57,7 +57,8 @@ export async function stageOriginals(user:AuthUser, files:FileInput[], source:So
       receipts.push(hash);
     }
     return receipts;
-  },{timeout:30000});
+  };
+  return transaction ? stage(transaction) : prisma.$transaction(stage, { timeout: 30000 });
 }
 
 export async function backupSummary() {
@@ -155,9 +156,9 @@ export async function restoreOriginal(candidateId:string, storedName:string) {
   if(bytes.length && digest(bytes)===hash) return bytes;
 }
 const bindingKey=(candidate:string,stored:string)=>"cv-binding:v1:"+digest(JSON.stringify([candidate,stored]));
-export async function bindOriginal(candidateId:string,storedName:string,bytes:Buffer) {
+export async function bindOriginal(candidateId:string,storedName:string,bytes:Buffer,db:DB=prisma) {
   if(!mirrorEnabled()) return;
   const key=bindingKey(candidateId,storedName), hash=digest(bytes);
-  if(!(await load(prisma,hash))) return;
-  await prisma.runtimeState.upsert({where:{key},create:{key,value:{hash}},update:{}});
+  if(!(await load(db,hash))) return;
+  await db.runtimeState.upsert({where:{key},create:{key,value:{hash}},update:{}});
 }

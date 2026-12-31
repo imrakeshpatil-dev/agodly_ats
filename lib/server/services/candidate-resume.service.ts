@@ -2,6 +2,7 @@ import { promises as fs } from "fs";
 import path from "path";
 
 import { CandidateProfileUpdate, CandidateRecord } from "../types/candidate";
+import { randomUUID } from "node:crypto";
 import { createId } from "../utils/id";
 import { resolveRuntimeDataPath } from "../utils/runtime-data";
 import { cvParserService } from "./cv-parser.service";
@@ -31,14 +32,15 @@ class CandidateResumeService {
   async storeAndBuildPatch(
     candidate: CandidateRecord,
     file: Express.Multer.File,
-    actor: CandidateResumeActor
+    actor: CandidateResumeActor,
+    options: { localEvidenceOnly?: boolean } = {}
   ): Promise<CandidateProfileUpdate> {
     const extension = path.extname(file.originalname).replace(".", "").toLowerCase();
     await fs.mkdir(this.resumeDir, { recursive: true });
 
-    const storedFileName = `${Date.now()}-${createId()}-${sanitizeFileName(file.originalname)}`;
+    const storedFileName = `${Date.now()}-${randomUUID()}-${sanitizeFileName(file.originalname)}`;
     const storedPath = path.resolve(this.resumeDir, storedFileName);
-    await fs.writeFile(storedPath, file.buffer);
+    await fs.writeFile(storedPath, file.buffer, { flag: "wx", mode: 0o600 });
 
     const now = new Date().toISOString();
     const version: CandidateResumeVersion = {
@@ -57,8 +59,13 @@ class CandidateResumeService {
     let parsingStatus: "COMPLETED" | "FAILED" = "COMPLETED";
     let extraction: Record<string, unknown>;
     try {
-      const parsed = await cvParserService.parseResumeFile(file.buffer, extension, file.originalname);
+      const parsed = options.localEvidenceOnly
+        ? await cvParserService.parseEvidenceOnly(file.buffer, extension === "pdf" ? "pdf" : "docx")
+        : await cvParserService.parseResumeFile(file.buffer, extension, file.originalname);
       extraction = buildReadableExtraction(parsed);
+      if (options.localEvidenceOnly && typeof parsed.parsedData?.resumeText === "string") {
+        extraction.resumeText = parsed.parsedData.resumeText;
+      }
     } catch (error) {
       parsingStatus = "FAILED";
       extraction = {
@@ -119,15 +126,17 @@ export const buildDataPreservingResumePatch = (
       : [])
   ];
   const timeline = Array.isArray(existingData.timeline) ? existingData.timeline : [];
+  const { resumeText, ...resumeExtraction } = extraction;
 
   return {
     resumeUrl: version.resumeUrl,
     parsingStatus,
     parsedData: {
       ...existingData,
+      ...(typeof resumeText === "string" && { resumeText }),
       originalResume: version,
       resumeVersions,
-      resumeExtraction: extraction,
+      resumeExtraction,
       parser: String(extraction.parser || "CV_ATTACHMENT"),
       parsedAt: String(extraction.parsedAt || timestamp),
       timeline: [
