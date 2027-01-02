@@ -12,7 +12,7 @@ const route = (write: boolean) => handle(async (req, res) => {
   if (!sheetsEnabled()) throw new AppError("Google Sheets intake disabled",409);
   if (write) {
     if (req.body?.action === "sync") await syncSheet();
-    else if (req.body?.action === "review") await acknowledgeSheet(authUser,req.body);
+    else if (req.body?.action === "review" || req.body?.action === "apply-jd") await acknowledgeSheet(authUser,req.body);
     else throw new AppError("Choose a valid action",400);
   }
   res.status(200).json({ success: true, ...await sheetReport() });

@@ -1,5 +1,5 @@
 import { sheetClientResolver } from "./sheet-client-links";
-import type { Prisma } from "@prisma/client";
+import type { Job, Prisma, RequirementSheetSource } from "@prisma/client";
 import { AppError } from "../../middleware/error.middleware";
 import { jobService, sheetStatusKey as statusKey } from "../job.service";
 import { normalizeJobInput } from "../job-domain";
@@ -18,6 +18,29 @@ const inactive = "Inactive in sheet";
 const changes = (base: string[], row: string[]) => columns.flatMap((field,i) =>
   base[i] !== row[i] ? [{ field, before: base[i], after: row[i] }] : []);
 
+const formulaError = (value: string) => /^#(?:REF!|VALUE!|N\/A|DIV\/0!|NAME\?|NUM!|ERROR!|NULL!|LOADING!)/i.test(value);
+
+type ReviewSource = RequirementSheetSource & {
+  job: Pick<Job, "status" | "visibilityScope" | "approvedAt" | "approvedByUserId" | "jdText" | "description"> | null;
+};
+
+// Derive both the preview and the permitted write from the saved revisions. Request
+// bodies carry version tokens only. Never trust a JD, status or diff from the browser.
+function reviewDetails(source: ReviewSource, poll: Prisma.JsonValue | undefined) {
+  const { job } = source;
+  const row = source.latest as string[];
+  const diffs = job && source.issue === revised ? changes(source.original as string[], row) : [];
+  const hasJdChange = diffs.some(c => c.field === columns[16]);
+  const status = poll as { checkedAt?: string; failed?: boolean } | undefined;
+  const age = Date.now() - Date.parse(status?.checkedAt || "");
+  const canApplyJd = hasJdChange && diffs.length === 1 && !!job && job.status === "DRAFT" &&
+    job.visibilityScope === "RECRUITMENT_TEAM" && !job.approvedAt && !job.approvedByUserId &&
+    source.imported && !!source.rowNumber && row[0] === source.reqId && isOpen(row) &&
+    !!row[16]?.trim() && row[16].length <= 20000 && !row.some(formulaError) &&
+    sheetsEnabled() && status?.failed === false && age >= 0 && age < 10 * 60_000;
+  return { changes: diffs, canApplyJd, atsJd: hasJdChange ? job?.jdText || job?.description || "" : undefined };
+}
+
 function toDate(raw: string) {
   if (!raw) return null;
   const match = raw.match(/^(\d{1,2}) ([A-Za-z]{3}) (\d{4})$/);
@@ -34,7 +57,7 @@ export function sheetDraft(row: string[], clientId: string | null) {
   if (!client || !title || title.length > 140 || !["C2C","C2H","FTE"].includes(jobType) ||
       !/^\d+$/.test(seats) || !location || notes.length > 20000 ||
       (experience && !/^\d+(\.\d+)?\+?$/.test(experience)) ||
-      row.some(v => /^#(REF!|VALUE!|N\/A|DIV\/0!|NAME\?|NUM!|ERROR!)/.test(v))) throw Error();
+      row.some(formulaError)) throw Error();
   const unit = normalize(rate).replace(/\s/g,"");
   const billingRateType = unit === "inr/hour" ? "Hourly" : unit === "inr/month" ? "Monthly" : null;
   const number = amount.replace(/^₹\s*/,"");
@@ -156,7 +179,8 @@ export async function syncSheet() {
 export async function sheetReport() {
   const status = await prisma.runtimeState.findUnique({ where: { key: statusKey } });
   const sources = await prisma.requirementSheetSource.findMany({ orderBy: { reqId: "asc" }, include: {
-    job: { select: { status: true, clientId: true, client: { select: { name: true } }, updatedAt: true } }
+    job: { select: { status: true, clientId: true, client: { select: { name: true } }, updatedAt: true,
+      visibilityScope: true, approvedAt: true, approvedByUserId: true, jdText: true, description: true } }
   } });
   // Reviews can be acknowledged between polls. Count the outstanding issues
   // from the same rows returned to management, plus rows without a valid ID.
@@ -168,20 +192,41 @@ export async function sheetReport() {
     return { id:s.reqId, client:row[1], title:row[2], status:row[10], issue:s.issue, row:s.rowNumber,
       jobId:s.jobId, jobStatus:s.job?.status, atsClient:s.job?.client?.name, needsClient:!!s.job && !s.job.clientId, hasNotes:!!row[16],
       revision:s.updatedAt.toISOString(), jobRevision:s.job?.updatedAt.toISOString(),
-      changes:s.job && s.issue === revised ? changes(s.original as string[],row) : [] };
+      ...reviewDetails(s, last) };
   }) };
 }
 
-// Acknowledgement records review only. Managers edit the job and change its lifecycle explicitly.
+// Review keeps the ATS wording. Only a separate, explicit apply-jd request can
+// update a draft. Neither action can approve, publish or change other job fields.
 export async function acknowledgeSheet(user: AuthUser, input: Record<string, unknown>) {
+  const applyJd = input.action === "apply-jd";
+  if (!applyJd && input.action !== "review") throw new AppError("Choose a valid review action.", 400);
   await prisma.$transaction(async tx => {
     const source = await tx.requirementSheetSource.findUnique({ where: { reqId: String(input.id) }, include: { job: true } });
     if (!source?.job || source.issue !== revised || source.updatedAt.toISOString() !== input.revision ||
         source.job.updatedAt.toISOString() !== input.jobRevision) throw new AppError("Refresh and review the latest revision.",409);
     const job = source.job;
-    await tx.requirementSheetSource.update({ where: { reqId: source.reqId }, data: { original:source.latest as string[], issue:"" } });
+    const latest = source.latest as string[];
+    const audit: Prisma.JsonObject = { reqId:source.reqId, fields:changes(source.original as string[],latest).map(c => c.field) };
+    if (applyJd) {
+      const poll = await tx.runtimeState.findUnique({ where: { key: statusKey } });
+      if (!reviewDetails(source, poll?.value).canApplyJd) {
+        throw new AppError("Sync and review this requirement again. Only a valid JD-only change on an open draft can be applied.",409);
+      }
+      const jdText = latest[16];
+      const result = await tx.job.updateMany({
+        where: { id:job.id, updatedAt:job.updatedAt, status:"DRAFT", approvedAt:null, approvedByUserId:null, visibilityScope:"RECRUITMENT_TEAM" },
+        data: { jdText, description:jdText, updatedByUserId:user.id }
+      });
+      if (result.count !== 1) throw new AppError("The draft changed. Refresh and review again.",409);
+      audit.jdText = { from:job.jdText || job.description || "", to:jdText };
+    }
+    const result = await tx.requirementSheetSource.updateMany({
+      where: { reqId: source.reqId, jobId:job.id, issue:revised, updatedAt:source.updatedAt },
+      data: { original:latest, issue:"" }
+    });
+    if (result.count !== 1) throw new AppError("The sheet changed. Refresh and review again.",409);
     await tx.jobAudit.create({ data: { jobId:job.id, jobTitle:job.title, actorId:user.id, actorName:user.name,
-      action:"SHEET_CHANGE_REVIEWED", fromStatus:job.status, toStatus:job.status, changes:{ reqId:source.reqId,
-        fields:changes(source.original as string[],source.latest as string[]).map(c => c.field) } } });
+      action:applyJd ? "SHEET_JD_APPLIED" : "SHEET_CHANGE_REVIEWED", fromStatus:job.status, toStatus:job.status, changes:audit } });
   });
 }

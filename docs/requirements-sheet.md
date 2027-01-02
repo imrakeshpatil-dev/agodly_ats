@@ -8,7 +8,9 @@ The ATS checks the selected workbook every five minutes. It reads only the pinne
 
 Keep each Req ID unique and stable across sorting, corrections and status changes. New Open or Active rows create management drafts. An unmatched client stays blank until a manager chooses the right ATS client. Missing IDs, conflicting rows, unsupported rates, possible existing roles and removed source rows need review. A similar title for the same client can represent a legitimate repeat opening. Check the existing job before creating a separate requirement manually. Never reuse a deleted requirement's ID.
 
-Changes to linked rows never edit or close jobs automatically. Review the differences and update the job or its status in ATS as appropriate. **Mark reviewed** records the decision to keep the current ATS values and clears the flag. It never copies the new values, publishes a draft or closes an existing job.
+Changes to linked rows never edit or close jobs automatically. In **Dashboard → Shared requirements** or **Jobs**, choose **Review changes** to see what changed. When only JD / notes changed on an open, unapproved draft, compare the current ATS JD with the latest sheet text. Check for internal notes. **Use sheet JD** replaces the draft description with that text. **Keep ATS draft** retains the existing wording. Both decisions are recorded and leave the draft pending.
+
+For changes involving other fields, use **Review draft** to edit the ATS values as needed. **Mark reviewed** keeps those values and clears the flag. Approval always requires a separate **Approve and activate** action. If the source is missing, duplicated, on hold or closed, correct it at the source as appropriate and use **Sync now** before trying again.
 
 ## Operation and recovery
 

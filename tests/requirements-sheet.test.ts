@@ -118,6 +118,7 @@ test("Sheets reconciliation preserves ownership, requires approval and never pub
   const activate = (token: string, reviewedRevision = saved.updatedAt.toISOString()) =>
     approve(request(token, jobPath + "/status", { status: "ACTIVE", reviewedRevision }), params);
   const review = (token: string, details: object) => POST(request(token, endpoint, { action: "review", ...details }));
+  const applyJd = (token: string, details: object) => POST(request(token, endpoint, { ...details, action: "apply-jd" }));
   await t.test("only active management can see drafts and access the source report", async () => {
     assert.equal(saved.status, "DRAFT");
     assert.equal(saved.visibilityScope, "RECRUITMENT_TEAM");
@@ -172,7 +173,9 @@ test("Sheets reconciliation preserves ownership, requires approval and never pub
     assert.equal((await activate(mgr)).status, 409);
     await reconcileSheet([open, row("req-1"), ...others]);
     assert.equal((await item("REQ-1")).issue, "Duplicate Req ID");
-    assert.equal((await activate(mgr)).status, 409);
+    const conflict = await activate(mgr);
+    assert.equal(conflict.status, 409);
+    assert.match((await conflict.json()).error.message, /REQ-1.*Duplicate Req ID/);
   });
   await t.test("review is versioned, auditable and cannot activate a held job or overwrite its terms", async () => {
     const revised = [...open];
@@ -191,17 +194,102 @@ test("Sheets reconciliation preserves ownership, requires approval and never pub
     assert.equal((await acknowledged.json()).summary.review, beforeReview - 1);
     assert.equal((await review(mgr, change)).status, 409);
     assert.equal((await item("REQ-1")).issue, "");
-    assert.equal((await activate(mgr)).status, 409);
+    const held = await activate(mgr);
+    assert.equal(held.status, 409);
+    assert.match((await held.json()).error.message, /REQ-1.*On hold/);
     assert.deepEqual(await prisma.job.findFirstOrThrow(), saved);
     const audit = await prisma.jobAudit.findFirstOrThrow({ where: { action: "SHEET_CHANGE_REVIEWED" } });
     assert.equal(audit.actorId, users[0].id);
     await reconcileSheet([open, ...others]);
-    assert.equal((await activate(mgr)).status, 409);
+    const pending = await activate(mgr);
+    assert.equal(pending.status, 409);
+    assert.match((await pending.json()).error.message, /REQ-1.*Review changes/i);
     assert.equal((await review(mgr, await item("REQ-1"))).status, 200);
+  });
+  await t.test("JD application rejects mixed changes, bad notes, a held row and a stale or failed sync", async () => {
+    const updated = [...open];
+    updated[16] = "New draft description";
+    const before = await prisma.job.findUniqueOrThrow({ where: { id: saved.id } });
+    assert.equal((await item("REQ-1")).atsJd, undefined);
+    for (const [index, value] of [[10, "Closed"], [10, "On hold"], [14, "1700"], [16, ""],
+      [16, "x".repeat(20001)], [16, "#REF!"], [16, "#N/A"]] as const) {
+      const invalid = [...updated];
+      invalid[index] = value;
+      await reconcileSheet([invalid, ...others]);
+      const change = await item("REQ-1");
+      assert.equal(change.canApplyJd, false);
+      assert.equal((await applyJd(mgr, change)).status, 409);
+      assert.equal((await item("REQ-1")).issue, "Review sheet changes");
+    }
+    await reconcileSheet([updated, ...others]);
+    const current = await item("REQ-1");
+    assert.equal(current.canApplyJd, true);
+    for (const value of [
+      { failed: true, checkedAt: new Date().toISOString() },
+      { failed: false, checkedAt: new Date(Date.now() - 600_000).toISOString() }
+    ]) {
+      await prisma.runtimeState.update({ where: { key:"sheet-intake:status" }, data: { value } });
+      assert.equal((await item("REQ-1")).canApplyJd, false);
+      assert.equal((await applyJd(mgr, current)).status, 409);
+    }
+    assert.deepEqual(await prisma.job.findUniqueOrThrow({ where: { id: saved.id } }), before);
+    assert.equal(await prisma.jobAudit.count({ where: { action:"SHEET_JD_APPLIED" } }), 0);
+    await reconcileSheet([open, ...others]);
+  });
+  const sheetJd = "Read-only source text for management to review";
+  await t.test("applying a JD requires a current manager decision and leaves the job pending with all other data intact", async () => {
+    const updated = [...open];
+    updated[16] = "Earlier sheet text";
+    await reconcileSheet([updated, ...others]);
+    const staleSheet = await item("REQ-1");
+    updated[16] = sheetJd;
+    await reconcileSheet([updated, ...others]);
+    assert.equal((await applyJd(mgr, staleSheet)).status, 409);
+    const staleJob = await item("REQ-1");
+    const edit = await updateJob(request(mgr, jobPath, { jdText:"Hand edited draft", reviewedRevision:staleJob.jobRevision }, "PATCH"), params);
+    assert.equal(edit.status, 200);
+    assert.equal((await applyJd(mgr, staleJob)).status, 409);
+    const before = await prisma.job.findUniqueOrThrow({ where: { id:saved.id } });
+    const change = await item("REQ-1");
+    assert.equal(change.atsJd, "Hand edited draft");
+    assert.equal(change.canApplyJd, true);
+    assert.equal(change.changes[0].before, open[16]);
+    assert.equal(change.changes[0].after, sheetJd);
+    assert.equal((await applyJd(rec, change)).status, 403);
+    assert.equal((await activate(mgr, change.jobRevision)).status, 409);
+    const applied = await applyJd(mgr, { ...change, jdText:"Forged request", clientId:"wrong", status:"ACTIVE" });
+    assert.equal(applied.status, 200);
+    const report = (await applied.json()).items.find((r: { id:string }) => r.id === "REQ-1");
+    assert.equal(report.issue, "");
+    assert.equal(report.atsJd, undefined);
+    assert.equal(report.canApplyJd, false);
+    assert.equal((await applyJd(mgr, change)).status, 409);
+    const after = await prisma.job.findUniqueOrThrow({ where: { id:saved.id } });
+    assert.deepEqual(after, { ...before, jdText:sheetJd, description:sheetJd, updatedAt:after.updatedAt, updatedByUserId:users[0].id });
+    assert.ok(after.updatedAt > before.updatedAt);
+    assert.equal(report.jobRevision, after.updatedAt.toISOString());
+    for (const reviewedRevision of [undefined, change.jobRevision]) {
+      const staleEdit = await updateJob(request(mgr, jobPath, { jdText:"Old editor", reviewedRevision }, "PATCH"), params);
+      assert.equal(staleEdit.status, 409);
+      assert.match((await staleEdit.json()).error.message, /Reopen the latest draft/);
+    }
+    assert.deepEqual(await prisma.job.findUniqueOrThrow({ where: { id:saved.id } }), after);
+    assert.equal((await activate(mgr, change.jobRevision)).status, 409);
+    assert.equal((await list(rec)).length, 0);
+    const audits = await prisma.jobAudit.findMany({ where: { action:"SHEET_JD_APPLIED" } });
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].actorId, users[0].id);
+    assert.equal(audits[0].toStatus, "DRAFT");
+    assert.equal(audits[0].fromStatus, "DRAFT");
+    assert.deepEqual(await prisma.candidate.findMany(), [candidate]);
+    await reconcileSheet([updated, ...others]);
+    assert.equal((await item("REQ-1")).issue, "");
+    assert.equal((await item("REQ-1")).canApplyJd, false);
   });
   await t.test("the published JD and commercial terms reflect manager edits, with draft history private", async () => {
     const edit = async (fields: object) => {
-      const response = await updateJob(request(mgr, jobPath, fields, "PATCH"), params);
+      const reviewedRevision = (await item("REQ-1")).jobRevision;
+      const response = await updateJob(request(mgr, jobPath, { ...fields, reviewedRevision }, "PATCH"), params);
       const payload = await response.json();
       assert.equal(response.status, 200, JSON.stringify(payload));
       return payload.data.job;
@@ -234,6 +322,13 @@ test("Sheets reconciliation preserves ownership, requires approval and never pub
     assert.equal(published.job.description, jdText);
     assert.equal(published.job.jdText, jdText);
     assert.ok(!JSON.stringify(published).includes(open[16]));
+    assert.ok(!JSON.stringify(published).includes(sheetJd));
+    assert.ok(!JSON.stringify(published).includes("Hand edited draft"));
+    await reconcileSheet([open, ...others]);
+    const active = await item("REQ-1");
+    assert.equal(active.canApplyJd, false);
+    assert.equal((await applyJd(mgr, active)).status, 409);
+    assert.equal((await details(rec)).job.jdText, jdText);
     assert.ok(published.audit.some((a: { action: string }) => a.action === "APPROVED"));
     assert.ok(JSON.stringify((await details(mgr)).audit).includes(open[16]));
     assert.equal((await list(rec))[0].status, "ACTIVE");
@@ -254,6 +349,7 @@ test("Sheets reconciliation preserves ownership, requires approval and never pub
     await prisma.runtimeState.update({ where: { key: "app-state" }, data: { value: { users: [{ ...users[0], status: "Archived" }, users[1]] } } });
     assert.ok([401,403].includes((await GET(request(mgr, endpoint))).status));
     assert.ok([401,403].includes((await POST(request(mgr, endpoint, { action: "review" }))).status));
+    assert.ok([401,403].includes((await applyJd(mgr, await item("REQ-1"))).status));
     assert.deepEqual((await prisma.runtimeState.findUniqueOrThrow({ where: { key: "candidate-store" } })).value, candidateData);
     assert.deepEqual(await prisma.candidate.findMany(), [candidate]);
     assert.equal(network.mock.callCount(), 0);

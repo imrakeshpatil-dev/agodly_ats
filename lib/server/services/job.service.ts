@@ -143,6 +143,11 @@ class JobService {
     }
 
     const shared = existing.visibilityScope === "RECRUITMENT_TEAM";
+    // A manager may have applied a newer sheet JD while this editor was open.
+    if (shared && input.reviewedRevision !== existing.updatedAt.toISOString() &&
+        await prisma.requirementSheetSource.findUnique({ where: { jobId }, select: { reqId: true } })) {
+      throw new AppError("This requirement changed. Reopen the latest draft and review its JD before saving.", 409);
+    }
     if (input.visibilityScope === "RECRUITMENT_TEAM" && !shared) {
       throw new AppError("Create a shared draft for management approval", 409);
     }
@@ -205,7 +210,7 @@ class JobService {
     const job = await prisma.$transaction(async (tx) => {
       await this.requireCurrentVersion(tx, existing);
       if (activating && shared) {
-        const sheet = await tx.requirementSheetSource.findUnique({ where: { jobId }, select: { issue: true, latest: true } });
+        const sheet = await tx.requirementSheetSource.findUnique({ where: { jobId }, select: { reqId: true, issue: true, latest: true } });
         if (sheet) {
           const status = await tx.runtimeState.findUnique({ where: { key: sheetStatusKey } });
           const summary = status?.value as { checkedAt?: string; failed?: boolean } | undefined;
@@ -213,8 +218,15 @@ class JobService {
           if (!sheetsEnabled() || summary?.failed !== false || !Number.isFinite(age) || age < 0 || age >= MAX_SHEET_AGE_MS) {
             throw new AppError("Sync Google Sheets in Jobs before activation. A successful sync within the last 10 minutes is required.", 409);
           }
-          if (sheet.issue || !["open","active"].includes(String((sheet.latest as string[])[10]).toLowerCase())) {
-            throw new AppError("Check Google Sheets in Jobs. Resolve the source issue and confirm the requirement is open before activation.", 409);
+          const sourceStatus = String((sheet.latest as string[])[10] || "").trim();
+          if (sheet.issue && sheet.issue !== "Review sheet changes") {
+            throw new AppError(`${sheet.reqId} · ${sheet.issue}. Correct the source in Google Sheets, then sync again.`, 409);
+          }
+          if (!["open","active"].includes(sourceStatus.toLowerCase())) {
+            throw new AppError(`${sheet.reqId} is ${sourceStatus || "missing its status"} in Google Sheets. Only open requirements can be activated.`, 409);
+          }
+          if (sheet.issue) {
+            throw new AppError(`${sheet.reqId} has unreviewed changes. Select Review changes in Shared requirements before approving.`, 409);
           }
         }
       }

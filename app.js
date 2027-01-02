@@ -1388,7 +1388,9 @@ function onSectionClick(event) {
     ui.jobs.draft = createJobDraft(job);
     ui.jobs.mode = "create";
     ui.jobs.createStep = 2;
-    renderSection();
+    if (ui.activeSection === "jobs") renderSection();
+    else goToSection("jobs");
+    document.querySelector(".jobs-create-header")?.scrollIntoView({ block: "start" });
     return;
   }
 
@@ -1476,14 +1478,29 @@ function onSectionClick(event) {
     renderSection();
     return;
   }
+  if (action === "sheet-retry") {
+    void refreshRequirementSheet();
+    return;
+  }
   if (action === "sheet-sync") {
     void refreshRequirementSheet({ action: "sync" });
     return;
   }
-  if (action === "sheet-review") {
-    const item = ui.jobs.sheetReview?.data?.items.find(row => row.id === actionNode.dataset.reqId);
-    if (item && confirm("Mark " + item.id + " reviewed? This clears the flag and keeps the ATS job unchanged. Edit the job separately to apply changes or close it.")) {
-      void refreshRequirementSheet({ action: "review", id: item.id, revision: item.revision, jobRevision: item.jobRevision });
+  if (action === "inspect-sheet-change") {
+    showSheetReview(actionNode.dataset.jobId);
+    return;
+  }
+  if (action === "sheet-review" || action === "sheet-apply-jd") {
+    const view = ui.jobs.sheetReview;
+    const item = view?.data?.items.find(row => row.id === actionNode.dataset.reqId);
+    if (!item || view.loading || item.revision !== actionNode.dataset.revision ||
+        item.jobRevision !== actionNode.dataset.jobRevision || !canManageRequirements()) return;
+    const apply = action === "sheet-apply-jd";
+    if (apply && !item.canApplyJd) return;
+    const message = apply ? "Replace the JD in draft " + item.id + " with the sheet text shown? The draft will still need approval."
+      : "Keep the current ATS values for " + item.id + " and mark the changes reviewed? No sheet text will be copied.";
+    if (confirm(message)) {
+      void refreshRequirementSheet({ action: apply ? "apply-jd" : "review", id: item.id, revision: item.revision, jobRevision: item.jobRevision });
     }
     return;
   }
@@ -4977,15 +4994,83 @@ function isSharedRequirementOpen(job) {
   return isSharedRequirement(job) && Boolean(job.approvedAt) && normalizeJobStatus(job.status) === "ACTIVE";
 }
 
-function renderRequirementSheet() {
-  if (!ui.sheetIntakeEnabled || !canManageRequirements()) return "";
-  const view = ui.jobs.sheetReview ||= { expanded: false, loading: false, checked: 0, data: null, error: "" };
+function requirementReviewState() {
+  if (!ui.sheetIntakeEnabled || !canManageRequirements()) return null;
+  const view = ui.jobs.sheetReview ||= { expanded: false, loading: false, checked: 0, data: null, error: "", selected: "", notice: null };
   if (!view.loading && Date.now() - view.checked > 60000) {
-    queueMicrotask(() => { if (view === ui.jobs.sheetReview && !view.loading && Date.now() - view.checked > 60000) void refreshRequirementSheet(); });
+    queueMicrotask(() => {
+      if (view === ui.jobs.sheetReview && !view.loading && Date.now() - view.checked > 60000) void refreshRequirementSheet();
+    });
   }
+  return view;
+}
+
+function sheetNeedsSync(view) {
+  const last = view?.data?.summary;
+  const age = Date.now() - Date.parse(last?.checkedAt || "");
+  return last?.failed !== false || !Number.isFinite(age) || age >= 600000;
+}
+
+function sheetApprovalBlock(item, view) {
+  if (!item) return "";
+  if (sheetNeedsSync(view)) return "Sync Google Sheets before approval";
+  if (!item.row) return "Source row missing in Google Sheets";
+  if (item.issue && !item.changes.length) return item.issue;
+  if (!["open", "active"].includes(String(item.status).trim().toLowerCase())) return "Google Sheets status is " + (item.status || "blank");
+  if (item.changes.length) return item.changes.length === 1 && item.changes[0].field === "JD / notes"
+    ? "JD changed in Google Sheets" : "Review changes in Google Sheets";
+  return item.issue || "";
+}
+
+function sheetDifferences(item, disabled) {
+  if (!item.changes.length) return "";
+  const jdOnly = item.changes.length === 1 && item.changes[0].field === "JD / notes";
+  const canApply = jdOnly && item.canApplyJd;
+  const buttons = `data-req-id="${escapeHtml(item.id)}" data-revision="${escapeHtml(item.revision)}" data-job-revision="${escapeHtml(item.jobRevision)}" ${disabled ? "disabled" : ""}`;
+  return `<div class="sheet-compare">
+    ${item.changes.map(change => {
+      const jd = change.field === "JD / notes" && typeof item.atsJd === "string";
+      return `<div class="sheet-values">
+        <div><b>${jd ? "Current ATS JD" : "Previous sheet · " + escapeHtml(change.field)}</b><p data-scroll-preserve>${escapeHtml((jd ? item.atsJd : change.before) || "Blank")}</p></div>
+        <div><b>${jd ? "Latest sheet JD / notes" : "Latest sheet · " + escapeHtml(change.field)}</b><p data-scroll-preserve>${escapeHtml(change.after || "Blank")}</p></div>
+      </div>`;
+    }).join("")}
+    <p class="panel-subtitle">${canApply ? "Check for internal notes before copying the JD. Approval is a separate step." : "Edit the ATS job separately if needed. Marking it reviewed keeps all current ATS values."}</p>
+    <div class="table-actions">
+      ${canApply ? `<button class="tool-btn primary" type="button" data-action="sheet-apply-jd" ${buttons}>Use sheet JD</button>` : ""}
+      <button class="tool-btn" type="button" data-action="sheet-review" ${buttons}>${canApply ? "Keep ATS draft" : "Mark reviewed"}</button>
+    </div>
+  </div>`;
+}
+
+function requirementApprovalButton(job, view, item) {
+  const block = sheetApprovalBlock(item, view);
+  const checking = view && !view.data && !view.error;
+  const inspect = block && item.changes.length && !sheetNeedsSync(view);
+  const action = inspect ? "inspect-sheet-change" : block ? "sheet-sync" : "approve-requirement";
+  const label = checking ? "Checking…" : inspect ? (view.selected === job.id ? "Hide changes" : "Review changes")
+    : block ? "Sync now" : "Approve and activate";
+  return `<button type="button" class="tool-btn primary" data-action="${action}" data-job-id="${escapeHtml(job.id)}"
+    ${inspect ? 'aria-expanded="' + (view.selected === job.id) + '"' : ""} ${checking || (item && view.loading) ? "disabled" : ""}>${label}</button>`;
+}
+
+function showSheetReview(jobId) {
+  const view = ui.jobs.sheetReview;
+  if (!view || !canManageRequirements()) return;
+  view.selected = view.selected === jobId ? "" : jobId;
+  renderSection();
+  if (!view.selected) return;
+  const panel = document.getElementById("activeSheetReview");
+  panel?.focus({ preventScroll: true });
+  panel?.scrollIntoView({ block: "nearest" });
+}
+
+function renderRequirementSheet() {
+  const view = requirementReviewState();
+  if (!view) return "";
   const { summary, items = [], url } = view.data || {};
   const time = summary?.checkedAt && new Date(summary.checkedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
-  const stale = time && Date.now() - Date.parse(summary.checkedAt) > 600000;
+  const stale = time && sheetNeedsSync(view);
   const attention = item => Boolean(item.issue && item.issue !== "Inactive in sheet");
   const rows = [...items].sort((a,b) => Number(attention(b)) - Number(attention(a)) || Number(!!b.jobId) - Number(!!a.jobId));
   const warning = view.error || (summary?.failed || stale ? "Sync needs attention. Check Google access and the Requirements headers, then sync again before approving drafts." : "");
@@ -5004,6 +5089,7 @@ function renderRequirementSheet() {
       </div>
     </div>
     ${warning ? `<p role="alert">${escapeHtml(warning)}</p>` : ""}
+    ${view.notice ? `<p role="status" class="sheet-feedback">${escapeHtml(view.notice.id + " · " + view.notice.message)}</p>` : ""}
     <div id="sheetRecords" data-scroll-preserve ${view.expanded ? "" : "hidden"}>
       <p class="panel-subtitle">Only open rows create drafts. Review the job description and client before approval. Later changes in Sheets need a management decision in ATS.</p>
       ${summary?.invalid?.length ? `<p role="alert">Check the Req ID in rows ${escapeHtml(summary.invalid.join(", "))}.</p>` : ""}
@@ -5020,12 +5106,11 @@ function renderRequirementSheet() {
             <strong>${escapeHtml(item.title || "Untitled role")}</strong>
             <p class="panel-subtitle">${escapeHtml(clientLabel)} · Sheet ${escapeHtml(item.row ? item.status || "unknown" : "row missing")} · ATS ${escapeHtml(item.jobStatus ? displayJobStatus(item.jobStatus) : "unlinked")}</p>
             ${alerts.length ? `<p class="sheet-alert">${escapeHtml(alerts.join(" · "))}</p>` : ""}
-            ${item.changes.map(c => `<div class="sheet-diff"><b>${escapeHtml(c.field)}</b><span>${escapeHtml(c.before || "Blank")}</span><span>→ ${escapeHtml(c.after || "Blank")}</span></div>`).join("")}
           </div>
           <div class="table-actions">
             ${job ? `<button class="tool-btn" type="button" data-action="edit-job" data-job-id="${escapeHtml(item.jobId)}">${item.jobStatus === "DRAFT" ? "Review draft" : "Edit job"}</button>` : ""}
-            ${item.changes.length ? `<button class="tool-btn" type="button" data-action="sheet-review" data-req-id="${escapeHtml(item.id)}" ${view.loading || warning ? "disabled" : ""}>Mark reviewed</button>` : ""}
           </div>
+          ${sheetDifferences(item, view.loading || stale || summary?.failed)}
         </article>`;
       }).join("") || '<p class="empty">No source rows to show.</p>'}
     </div>
@@ -5039,20 +5124,37 @@ async function refreshRequirementSheet(body) {
   const current = () => token === auth.token && view === ui.jobs.sheetReview && canManageRequirements();
   view.loading = true;
   view.error = "";
-  if (body) renderSection();
+  if (body) {
+    view.notice = null;
+    render({ preserveScroll: true });
+  }
   try {
     const data = await jobsApiRequest("/api/jobs/sheet-intake", body ? { method: "POST", body } : {});
     if (!current()) return;
     view.data = data;
-    if (body?.action === "sync") await hydrateStateFromBackend({ background: true });
+    if (body?.id) {
+      view.selected = "";
+      const item = data.items.find(row => row.id === body.id);
+      const result = body.action === "apply-jd" ? "Sheet JD saved to draft." : "Review saved. ATS values kept.";
+      view.notice = { id: body.id, message: result + (item?.jobStatus === "DRAFT" ? " Approval is still required." : "") };
+    }
+    if (body?.action === "sync" || body?.action === "apply-jd") await hydrateStateFromBackend({ background: true });
   } catch (error) {
     if (!current()) return;
-    view.data = null;
     view.error = error instanceof Error ? error.message : "Requirements unavailable. Retry sync.";
+    view.data = null;
+    if (body?.id && error.status === 409) {
+      try {
+        const latest = await jobsApiRequest("/api/jobs/sheet-intake");
+        if (current()) view.data = latest;
+      } catch { /* Keep the failed review visible until a manager retries. */ }
+    }
   } finally {
     view.checked = Date.now();
     view.loading = false;
-    if (current() && ui.activeSection === "jobs" && ui.jobs.mode === "list") render({ preserveScroll: true });
+    if (current() && (ui.activeSection === "dashboard" || (ui.activeSection === "jobs" && ui.jobs.mode === "list"))) {
+      render({ preserveScroll: true });
+    }
   }
 }
 
@@ -5064,20 +5166,35 @@ function renderSharedRequirements() {
   const drafts = canManageRequirements()
     ? state.jobs.filter(job => isSharedRequirement(job) && normalizeJobStatus(job.status) === "DRAFT") : [];
   const jobs = [...drafts, ...liveJobs];
+  const view = drafts.length ? requirementReviewState() : null;
+  const sources = new Map((view?.data?.items || []).filter(item => item.jobId).map(item => [item.jobId, item]));
   return `<section class="panel shared-requirements">
     <h2 class="panel-title">Shared requirements</h2>
+    ${view?.error ? `<p role="alert">${escapeHtml(view.error)} <button type="button" class="tool-btn" data-action="sheet-retry">Refresh review</button></p>` : ""}
     ${ui.activeSection === "jobs" && canManageRequirements() && ui.titanIntakeEnabled ? '<button class="tool-btn" type="button" data-action="open-titan-intake-review">Review Titan intake</button>' : ""}
     <p class="panel-subtitle">${liveJobs.length} open · ${drafts.length ? drafts.length + " awaiting approval · " : ""}${ui.requirementsLiveStatus}</p>
     ${jobs.length ? `<ul>${jobs.map(job => {
       const submissions = (state.requirementSubmissions || []).filter(row => row.jobId === job.id);
       const submitted = canManageRequirements() ? submissions.length : submissions.filter(row => row.submittedByUserId === user?.id).length;
       const submissionLabel = canManageRequirements() ? "Submissions in your scope" : "Your submissions";
+      const draft = normalizeJobStatus(job.status) === "DRAFT";
+      const item = draft && sources.get(job.id);
+      const block = sheetApprovalBlock(item, view);
+      const inspecting = block && item.changes.length && !sheetNeedsSync(view) && view.selected === job.id;
+      const saved = item && !block && view.notice?.id === item.id;
       return `<li><div><strong>${escapeHtml(job.title)}</strong>
-        <div class="panel-subtitle">${escapeHtml(findById(state.clients, job.clientId)?.name || "")} · ${escapeHtml(displayJobStatus(job.status))}${submitted ? " · " + submissionLabel + " " + submitted : ""}</div></div>
+        <div class="panel-subtitle">${item ? escapeHtml(item.id) + " · " : ""}${escapeHtml(findById(state.clients, job.clientId)?.name || "No client")} · ${escapeHtml(displayJobStatus(job.status))}${submitted ? " · " + submissionLabel + " " + submitted : ""}</div>
+        ${block ? `<p class="review-block">${escapeHtml(block)}${!item.changes.length && item.row ? ` · <a target="_blank" rel="noopener noreferrer" href="${escapeHtml(view.data.url + "&range=B" + item.row + ":R" + item.row)}">Open row ↗</a>` : ""}</p>` : ""}
+        ${saved ? `<p role="status" class="sheet-feedback">${escapeHtml(view.notice.message)}</p>` : ""}
+        </div>
         <div class="table-actions">
-          ${normalizeJobStatus(job.status) === "DRAFT" ? `<button class="tool-btn" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Review draft</button><button class="tool-btn primary" data-action="approve-requirement" data-job-id="${escapeHtml(job.id)}">Approve and activate</button>` : ""}
+          ${draft ? `<button class="tool-btn" type="button" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Review draft</button>${requirementApprovalButton(job, view, item)}` : ""}
           ${canRecordRequirementSubmission() && isSharedRequirementOpen(job) ? `<button class="tool-btn" data-action="open-requirement-submit" data-job-id="${escapeHtml(job.id)}">Record submission</button>` : ""}
         </div>
+        ${inspecting ? `<div class="sheet-inline-review" id="activeSheetReview" role="region" aria-label="Review changes for ${escapeHtml(item.id)}" tabindex="-1">
+          <a target="_blank" rel="noopener noreferrer" href="${escapeHtml(view.data.url + "&range=B" + item.row + ":R" + item.row)}">Open ${escapeHtml(item.id)} in Sheets ↗</a>
+          ${sheetDifferences(item, view.loading)}
+        </div>` : ""}
       </li>`;
     }).join("")}</ul>` : '<p class="empty">No shared requirements are open.</p>'}
   </section>`;
@@ -5143,6 +5260,9 @@ function startRequirementStream() {
 }
 
 function clearRequirementHistory() {
+  ui.jobs.mode = "list";
+  ui.jobs.createStep = 1;
+  ui.jobs.draft = createJobDraft();
   ui.jobs.sheetReview = null;
   ui.jobs.auditJobId = "";
   ui.jobs.auditEntries = [];
@@ -5331,6 +5451,7 @@ function renderJobsListSection() {
                 .map((job) => {
                   const client = findById(state.clients, job.clientId);
                   const owner = findById(state.users, job.assignedRecruiterId);
+                  const sheetItem = canManageRequirements() && ui.jobs.sheetReview?.data?.items.find(row => row.jobId === job.id);
                   return `
                     <tr class="jobs-table-row">
                       <td><div class="jobs-role-cell"><strong>${escapeHtml(job.title)}</strong><span>${escapeHtml(job.priority ? `${toTitleCase(String(job.priority).toLowerCase())} priority` : "Standard priority")}</span></div></td>
@@ -5356,7 +5477,7 @@ function renderJobsListSection() {
                           <summary class="tool-btn" aria-label="Actions for ${escapeHtml(job.title)}">Actions</summary>
                           <div class="job-actions-popover">
                             ${!isSharedRequirement(job) || canManageRequirements() || normalizeJobStatus(job.status) === "DRAFT" ? `<button type="button" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Edit job</button>` : ""}
-                            ${isSharedRequirement(job) && canManageRequirements() && normalizeJobStatus(job.status) === "DRAFT" ? `<button type="button" data-action="approve-requirement" data-job-id="${escapeHtml(job.id)}">Approve and activate</button>` : ""}
+                            ${isSharedRequirement(job) && canManageRequirements() && normalizeJobStatus(job.status) === "DRAFT" ? requirementApprovalButton(job, ui.jobs.sheetReview, sheetItem) : ""}
                             <button type="button" data-action="run-job-ai-shortlist" data-job-id="${escapeHtml(job.id)}">AI shortlist</button>
                             <button type="button" data-action="view-job-audit" data-job-id="${escapeHtml(job.id)}">View history</button>
                             <button type="button" data-action="duplicate-job" data-job-id="${escapeHtml(job.id)}">Duplicate as draft</button>
@@ -13176,6 +13297,7 @@ function createJobDraft(initial = {}) {
   const jobType = normalizeJobType(source.jobType);
   return {
     id: source.id ? String(source.id) : "",
+    updatedAt: String(source.updatedAt || ""),
     jdText: String(source.jdText || ""),
     title: String(source.title || ""),
     clientId: String(source.clientId || ""),
@@ -13454,6 +13576,7 @@ async function submitJobDraft(targetStatus) {
   const body = {
     title,
     jdText: String(draft.jdText || "").trim(),
+    ...(draft.id && isSharedRequirement(draft) ? { reviewedRevision: draft.updatedAt } : {}),
     clientId,
     locations: uniqueStringsLocal(draft.locations || []),
     location: uniqueStringsLocal(draft.locations || []).join(", "),
@@ -13495,6 +13618,7 @@ async function submitJobDraft(targetStatus) {
       method: editing ? "PATCH" : "POST",
       body
     });
+    if (ui.jobs.draft !== draft) return;
     const job = payload?.data?.job;
     if (!job) throw new Error("The Jobs API did not return the saved job.");
     replaceJobInState(job);
@@ -13525,7 +13649,7 @@ async function jobsApiRequest(path, options = {}) {
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || !payload?.success) {
-    throw new Error(payload?.error?.message || `Jobs request failed with HTTP ${response.status}`);
+    throw Object.assign(new Error(payload?.error?.message || `Jobs request failed with HTTP ${response.status}`), { status: response.status });
   }
   return payload;
 }
@@ -13561,6 +13685,15 @@ async function changeJobStatusViaApi(jobId, status) {
   const job = findById(state.jobs, jobId);
   if (!job || normalizeJobStatus(job.status) === normalizeJobStatus(status)) return;
   if (isSharedRequirement(job) && normalizeJobStatus(job.status) === "DRAFT" && normalizeJobStatus(status) === "ACTIVE") {
+    const view = ui.jobs.sheetReview;
+    const item = view?.data?.items.find(row => row.jobId === jobId);
+    if (sheetApprovalBlock(item, view)) {
+      if (item.changes.length && !sheetNeedsSync(view)) {
+        view.selected = "";
+        showSheetReview(jobId);
+      } else void refreshRequirementSheet({ action: "sync" });
+      return;
+    }
     const client = findById(state.clients, job.clientId)?.name || "No client selected";
     const summary = [job.title, client, (job.requiredSkills || []).join(", "), formatJobCommercials(job), job.jdText || job.description].filter(Boolean).join("\n");
     if (!window.confirm("Approve this requirement for all active recruiters?\n\n" + summary)) return;
@@ -13574,10 +13707,27 @@ async function changeJobStatusViaApi(jobId, status) {
   try {
     const payload = await jobsApiRequest(API_ROUTES.jobStatus(jobId), { method: "POST", body: { status, reason, reviewedRevision: job.updatedAt } });
     replaceJobInState(payload.data.job);
+    if (ui.jobs.sheetReview) {
+      ui.jobs.sheetReview.checked = 0;
+      ui.jobs.sheetReview.notice = null;
+    }
     invalidateJobInsights();
     saveState(state);
     renderSection();
   } catch (error) {
+    if (error.status === 409 && ui.sheetIntakeEnabled && canManageRequirements() && normalizeJobStatus(status) === "ACTIVE") {
+      const view = requirementReviewState();
+      await refreshRequirementSheet();
+      if (view !== ui.jobs.sheetReview) return;
+      const item = view?.data?.items.find(row => row.jobId === jobId);
+      if (item && normalizeJobStatus(job.status) === "DRAFT" && sheetApprovalBlock(item, view)) {
+        if (item.changes.length && !sheetNeedsSync(view)) {
+          view.selected = "";
+          showSheetReview(jobId);
+        }
+        return;
+      }
+    }
     alert(error instanceof Error ? error.message : "Unable to change job status.");
     renderSection();
   }
@@ -15630,6 +15780,7 @@ async function logoutCurrentUser() {
   const token = auth.token;
   ui.agents = null;
   clearRequirementHistory();
+  ui.isHydratingFromBackend = false;
   ui.titanIntakeEnabled = false;
   ui.sheetIntakeEnabled = false;
   ui.mockSearch = null;
@@ -15747,6 +15898,7 @@ async function hydrateStateFromBackend(options = {}) {
   if (ui.isHydratingFromBackend) return;
 
   const background = Boolean(options.background);
+  const session = auth.token;
   const startingRequirementVersion = requirementSnapshotVersion;
 
   try {
@@ -15757,6 +15909,7 @@ async function hydrateStateFromBackend(options = {}) {
     });
     const payload = await response.json().catch(() => ({}));
 
+    if (session !== auth.token) return;
     if (!response.ok || !payload?.success || !payload?.data || typeof payload.data !== "object") {
       throw new Error(payload?.error?.message || `Bootstrap failed with HTTP ${response.status}`);
     }
@@ -15784,13 +15937,14 @@ async function hydrateStateFromBackend(options = {}) {
     startRequirementStream();
     if (loadMockQueue) void runMockIngestion("refresh");
   } catch (error) {
+    if (session !== auth.token) return;
     if (!background || !ui.bootstrapLoaded) {
       ui.bootstrapLoaded = false;
       ui.bootstrapError = error instanceof Error ? error.message : "Unable to load dashboard data";
       render({ preserveScroll: true });
     }
   } finally {
-    ui.isHydratingFromBackend = false;
+    if (session === auth.token) ui.isHydratingFromBackend = false;
   }
 }
 
@@ -15930,6 +16084,7 @@ function saveState(value) {
 
 function sanitizeStateForBrowserStorage(value) {
   const snapshot = normalizeState(value);
+  snapshot.jobs = snapshot.jobs.filter(job => !isSharedRequirement(job) || (job.approvedAt && job.status !== "DRAFT"));
   snapshot.users = snapshot.users.map((user) => {
     const sanitized = { ...user };
     delete sanitized.password;
