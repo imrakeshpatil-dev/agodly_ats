@@ -79,9 +79,14 @@ export async function installSheetClientLink(request: Request) {
     let updated = 0;
     for (const source of sources) {
       const job = source.job;
-      const row = source.latest as string[];
-      if (!source.imported || source.issue || !source.rowNumber || norm(row[1]) !== alias ||
-          !["open","active"].includes(norm(row[10])) || !job || job.visibilityScope !== "RECRUITMENT_TEAM" ||
+      // An unrelated edit (for example, a revised JD) must stay flagged for the
+      // manager. Only the client field changes, and both snapshots must agree.
+      const sameOpenClient = [source.original, source.latest].every(snapshot => {
+        const row = snapshot as string[];
+        return row[0] === source.reqId && norm(row[1]) === alias && ["open","active"].includes(norm(row[10]));
+      });
+      if (!source.imported || (source.issue && source.issue !== "Review sheet changes") ||
+          !source.rowNumber || !sameOpenClient || !job || job.visibilityScope !== "RECRUITMENT_TEAM" ||
           job.status !== "DRAFT" || job.approvedAt || job.approvedByUserId ||
           (job.clientId && job.clientId !== client.id)) throw Error("CHECK_DRAFTS");
       if (job.clientId === client.id) continue;

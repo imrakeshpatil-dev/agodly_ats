@@ -92,8 +92,26 @@ test("Sheet client aliases reuse existing records and only backfill the selected
     await reconcileSheet(rows);
   });
 
-  await t.test("four drafts are linked and audited once without publishing or changing assignments", async () => {
+  await t.test("a disputed client or duplicate ID cannot be treated as a harmless revision", async () => {
+    const conflict = rows.map(r => [...r]);
+    conflict[1][1] = "Other";
+    for (const sourceRows of [conflict, [...rows, rows[1]]]) {
+      await reconcileSheet(sourceRows);
+      await assert.rejects(installSheetClientLink(link));
+      assert.equal((await verifySheetClientLinks()).links, 0);
+      assert.equal(await prisma.job.count({ where: { clientId: client.id } }), 0);
+    }
+    await reconcileSheet(rows);
+  });
+
+  await t.test("four drafts are linked and audited once while pending JD revisions stay flagged", async () => {
+    rows[0][16] = "Revised notes for review";
+    rows[3][16] = "New job description for review";
+    await reconcileSheet(rows);
+    const sourcesBefore = await prisma.requirementSheetSource.findMany({ orderBy: { reqId: "asc" } });
+    assert.equal(sourcesBefore.filter(s => s.issue === "Review sheet changes").length, 2);
     assert.equal((await installSheetClientLink(link)).updated, 4);
+    assert.deepEqual(await prisma.requirementSheetSource.findMany({ orderBy: { reqId: "asc" } }), sourcesBefore);
     assert.equal((await installSheetClientLink(link)).updated, 0);
     const report = await verifySheetClientLinks();
     assert.deepEqual([report.links, report.matched, report.expected], [1, 4, 4]);
@@ -105,7 +123,8 @@ test("Sheet client aliases reuse existing records and only backfill the selected
       assert.equal(job.approvedAt, null);
       assert.equal(job.ownerUserId, null);
       assert.equal(job.assignedRecruiterId, null);
-      assert.deepEqual(entry.latest, row(id));
+      assert.deepEqual(entry.latest, rows.find(r => r[0] === id));
+      assert.equal(job.jdText, row(id)[16]);
       assert.equal(await prisma.jobAudit.count({ where: { jobId: job.id } }), 2);
     }
     assert.equal(await prisma.jobAudit.count(), auditsBefore + 4);
