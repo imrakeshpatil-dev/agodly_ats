@@ -143,7 +143,7 @@ test("BD account lifecycle, access controls and management handoff", async t => 
     assert.equal((await appStateStoreService.getUsers()).find(user=>user.id==="b")?.managerId,"md");
   });
 
-  const payload = {...draft,accountId:id};
+  const payload = {...draft,accountId:id,minExperience:4,maxExperience:8,workingHours:"UK shift"};
   await t.test("onboarding creates a single canonical client and survives a stale ATS sync",async()=>{
     const stale = await appStateStoreService.getClients();
     await call("b",payload,409);
@@ -170,6 +170,7 @@ test("BD account lifecycle, access controls and management handoff", async t => 
     assert.equal(created.requirements[0].id,job.id);
     assert.equal(job.status,"DRAFT");
     assert.equal(job.visibilityScope,"RECRUITMENT_TEAM");
+    assert.deepEqual([job.minExperience,job.maxExperience,job.workingHours],[4,8,"UK shift"]);
     assert.equal(job.createdByUserId,"b");
     assert.equal(job.assignedRecruiterId,null);
     assert.equal(job.ownerUserId,null);

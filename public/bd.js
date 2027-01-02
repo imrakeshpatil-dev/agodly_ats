@@ -3,6 +3,7 @@
   "use strict";
 
   const icons = {
+    assist: "M10 4l2.3 6.7L19 13l-6.7 2.3L10 22l-2.3-6.7L1 13l6.7-2.3L10 4Zm9-3v7m-3.5-3.5h7",
     plus: "M12 5v14M5 12h14",
     close: "m6 6 12 12M6 18 18 6",
     right: "m9 6 6 6-6 6",
@@ -203,7 +204,7 @@
       "bd-clients": addAccount,
       "bd-pipeline": (session.filters.status ? "" :
         iconButton("scrollLeft", "Previous stage", "left") + iconButton("scrollRight", "Next stage", "right")) + addAccount,
-      "bd-tasks": needAccount ? addAccount : button("meeting", "Schedule meeting", "calendar") + addTask,
+      "bd-tasks": needAccount ? addAccount : (session.assist?.notesButton() || "") + button("meeting", "Schedule meeting", "calendar") + addTask,
       "bd-requirements": button("draft", "New JD draft", "plus", "", "bd-primary"),
       "bd-delivery": button("feedback", "Log feedback", "feedback", "", "bd-primary")
     };
@@ -367,7 +368,7 @@
       <button type="button" ${action("navigate", "bd-analytics")}>
         ${icon("chart")}<span>Business analytics ${muted("Compare acquisition, hiring demand and fulfilment")}</span>${icon("right")}</button>
     </div>`;
-    return `${overview}${summary}${help}<div class="bd-split">${daily(rows)}${pipeline}</div>
+    return `${overview}${summary}${help}${globalThis.AgodlyBDInsights?.overview(rows, session.data, drill) || ""}<div class="bd-split">${daily(rows)}${pipeline}</div>
       ${panel("Delivery", deliveryMetrics(jobs), link("navigate", "View delivery", "bd-delivery"))}`;
   }
 
@@ -402,7 +403,7 @@
       "bd-clients": () => panel(`Accounts (${rows.accounts.length})`, accountTable(rows.accounts)),
       "bd-tasks": () => taskMetrics(rows.tasks) + panel("Task list", tasksTable(rows.tasks)),
       "bd-requirements": () => jobMetrics(rows.jobs) + panel("Requirements", jobTable(rows.jobs)),
-      "bd-delivery": () => deliveryMetrics(rows.jobs) + panel("Delivery by requirement", jobTable(rows.jobs, true), "",
+      "bd-delivery": () => deliveryMetrics(rows.jobs) + (globalThis.AgodlyBDInsights?.delivery(rows.jobs, s.data, drill) || "") + panel("Delivery by requirement", jobTable(rows.jobs, true), "",
         "Age runs from opening to closure or today. First submission is the elapsed time from opening. Open seats exclude joins.") +
         panel("Upcoming renewals", renewalTable(rows.renewals), "", `Contracts ending in the next ${s.data.settings.renewalDays} days.`)
     };
@@ -465,6 +466,8 @@
       <div class="bd-actions">${button("task", "Add task", "plus", a.id, "bd-primary")}
         ${button("meeting", "Schedule meeting", "calendar", a.id)}${button("note", "Add note", "note", a.id)}
         ${a.clientId ? button("draft", "New JD draft", "role", a.id) : ""}</div>
+      ${session.assist?.accountButtons(a) || ""}
+      ${globalThis.AgodlyBDInsights?.account(a, jobs, data.settings) || ""}
       ${contribution ? panel("Client contribution", facts([["Recognised revenue", contribution.revenue],
         ["Company revenue share", contribution.share], ["Gross margin", contribution.margin]]),
         link("navigateRevenue", "Open Revenue", a.clientId), contribution.label + " · CEO and MD only") : ""}
@@ -491,6 +494,7 @@
       <div>Time to first submission · ${firstSubmission(job)}</div>
       ${job.accountId && job.status !== "UNLINKED" ? `<div class="bd-actions">${button("feedback", "Log feedback", "feedback", job.id, "bd-primary")}
         ${button("task", "Add task", "plus", job.accountId)}</div>` : ""}
+      ${session.assist?.poolButton(job) || ""}
       ${panel("Feedback & activity", timeline(session.data.events.filter(e => e.jobId === job.id)))}`);
   }
 
@@ -499,7 +503,7 @@
       ${facts([["Type", task.kind], ["Due date", dateText(task.dueDate)], ["Completed", when(task.completedAt)]])}
       <p class="bd-notes">${esc(task.notes)}</p>
       <div class="bd-actions">${task.completedAt ? "" : button("complete", "Complete", "check", task.id, "bd-primary")}
-        ${button("task", "Add follow-up", "plus", task.accountId)}</div>`);
+        ${button("task", "Add follow-up", "plus", task.accountId)}${task.kind === "Meeting" ? session.assist?.notesButton(task.accountId) || "" : ""}</div>`);
   }
 
   function field(name, label, value = "", config = {}) {
@@ -534,6 +538,10 @@
           return reportError("Enter up to 30 skills, each no longer than 80 characters.");
         }
         values.openings = Number(values.openings);
+        for (const key of ["minExperience", "maxExperience"]) {
+          if (values[key]) values[key] = Number(values[key]);
+          else delete values[key];
+        }
       }
       if (actionName === "settings") for (const key in values) values[key] = Number(values[key]);
       save({ action: actionName, ...ids, ...values });
@@ -589,11 +597,11 @@
   const accountField = (accounts, id) => field("accountId", "Account", id || session.filters.account,
     { list: [["", "Choose an account"], ...accounts.map(a => [a.id, a.name])], full: true, required: true });
 
-  function taskForm(accountId, kind) {
+  function taskForm(accountId, kind, title = "") {
     form(kind === "Meeting" ? "Schedule meeting" : "Add task", "task", `${accountField(session.data.accounts, accountId)}
       ${field("kind", "Type", kind, { required: true, list: kinds })}
       ${field("dueDate", "Due date (IST)", day(Date.now()), { required: true, type: "date" })}
-      ${field("title", "Title", "", { required: true, full: true })}
+      ${field("title", "Title", title, { required: true, full: true })}
       ${field("notes", "Notes", "", { full: true, max: 4000, rows: 4, hint: "Include meeting time, location or follow-up details." })}
       <small class="bd-full">This creates an internal reminder. No invitations or emails are sent.</small>`, "Save task");
   }
@@ -602,15 +610,20 @@
     const clients = session.data.accounts.filter(a => a.clientId);
     if (!clients.length) return dialog("New JD draft", empty("No linked clients yet",
       "Move an account to Client onboarded before adding a draft.", link("navigate", "Open pipeline", "bd-pipeline")));
-    form("New JD draft", "draft", `<small class="bd-full">Management reviews this draft before recruitment begins.</small>
+    const modal = form("New JD draft", "draft", `<small class="bd-full">Management reviews this draft before recruitment begins.</small>
       ${accountField(clients, accountId)}
+      ${field("jdText", "Job description", "", { required: true, full: true, rows: 6, max: 30000, hint: "Paste the client’s JD here, then review the details below." })}
+      ${session.assist?.jobButton() || ""}
       ${field("title", "Job title", "", { required: true, max: 140, full: true })}
       ${field("jobType", "Hiring type", "", { required: true, list: [["", "Select type"], "C2C", "C2H", "FTE"] })}
       ${field("openings", "Openings", 1, { type: "number", required: true, extra: 'min="1" max="10000"' })}
       ${field("location", "Location", "", { required: true })}
       ${field("workMode", "Work mode", "", { required: true, list: [["", "Select mode"], ["REMOTE", "Remote"], ["ONSITE", "On-site"], ["HYBRID", "Hybrid"]] })}
       ${field("requiredSkills", "Required skills", "", { full: true, max: 2450, hint: "Separate skills with commas" })}
-      ${field("jdText", "Job description", "", { required: true, full: true, rows: 7, max: 30000 })}`, "Submit for approval");
+      ${field("minExperience", "Minimum years", "", { type: "number", extra: 'min="0" max="80" step="0.1"' })}
+      ${field("maxExperience", "Maximum years", "", { type: "number", extra: 'min="0" max="80" step="0.1"' })}
+      ${field("workingHours", "Shift / working hours", "", { full: true, max: 120 })}`, "Submit for approval");
+    session.assist?.bindJob(modal);
   }
 
   function feedbackForm(jobId) {
@@ -645,6 +658,7 @@
     const modal = node.closest("dialog");
     const { accounts, data, jobs, details } = session;
     const task = () => data.tasks.find(t => t.id === key);
+    if (bd.startsWith("assist-")) return session.assist?.open(bd.slice(7), key, modal, node);
     switch (bd) {
       case "close": return modal.close();
       case "navigate": return session.navigate(key);
@@ -825,6 +839,19 @@
     const s = { root, section, user, request, navigate, clientContribution, shell, view: shell.lastElementChild, notice: shell.firstElementChild,
       filters: cleanFilters(), token: 0 };
     session = s;
+    s.assist = globalThis.AgodlyBDAssist?.create({
+      s, button, field, dialog, badge, muted, esc, accountField, taskForm, kinds, facts, reportError,
+      update(data) { indexSnapshot(data); render(); },
+      refreshAccount(id) {
+        if (session !== s) return;
+        const parent = [...s.shell.querySelectorAll("dialog[open][data-account]")].at(-1);
+        if (parent?.dataset.account === id) {
+          parent.close();
+          if (s.accounts.has(id)) accountDetail(s.accounts.get(id));
+        }
+      },
+      active: modal => session === s && s.shell.contains(modal) && modal.open
+    });
     shell.addEventListener("click", onAction);
     shell.addEventListener("change", event => {
       const key = event.target.dataset.filter;

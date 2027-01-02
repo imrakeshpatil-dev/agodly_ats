@@ -284,6 +284,8 @@ const BD_ROLES = new Set(["BD Manager", "BD Executive"]);
 const BD_SECTIONS = ["bd", "bd-pipeline", "bd-clients", "bd-tasks", "bd-requirements", "bd-delivery", "bd-agreements", "bd-performance", "bd-analytics"];
 const bdModules = {
   bd: "AgodlyBD",
+  "bd-insights": "AgodlyBDInsights",
+  "bd-assist": "AgodlyBDAssist",
   "bd-performance": "AgodlyBDPerformance",
   "bd-agreements": "AgodlyBDAgreements",
   "bd-analytics": "AgodlyBDAnalytics"
@@ -2725,7 +2727,9 @@ function openBDWorkspace(section) {
   // Load the overview's achievement card independently. The main workspace
   // stays usable if a supplementary chart is temporarily unavailable.
   const overview = section === "bd" ? loadBDModule("bd-performance").catch(() => null) : null;
-  Promise.all([loadBDModule(key), overview]).then(([module]) => {
+  const insights = ["bd", "bd-analytics"].includes(key) ? loadBDModule("bd-insights").catch(() => null) : null;
+  const assist = key === "bd" ? loadBDModule("bd-assist").catch(() => null) : null;
+  Promise.all([loadBDModule(key), overview, insights, assist]).then(([module]) => {
     if (!current()) return;
     view.module = module;
     return module.mount({ root, section, user: auth.user, request, navigate, accountId,

@@ -22,6 +22,21 @@
 
 A signed or approved agreement remains valid through its expiry date. Renew extends the same term and retains the original effective date. For a successor with its own start date, add a separate agreement with a distinct title. History preserves revisions and previous document counts. Only current document links are displayed. Keep file sharing restricted in Google Drive.
 
+## Phase F assistance
+
+- **Overview and Delivery** show repeat hiring and delays for the selected accounts. Open a card for the underlying record. A missed first submission or overdue client response uses the limits in Alerts, for open, unfilled requirements. Repeat demand is a reason to ask about future hiring, never a forecast.
+- **Client accounts** → open an account for its hiring history, a client brief with a suggested next step, or an editable proposal or follow-up. Review task opens the normal task form. The draft is temporary. There is no send action. Any outgoing communication still requires Rakesh’s explicit written approval.
+- **Tasks & meetings** → Meeting notes turns pasted notes into suggested internal tasks. Check each source sentence, owner context, action and date before saving. Today, tomorrow and weekday references use the day of extraction in India. Use explicit dates for older meetings. Only the action and selected date and type are saved for that account. The original meeting remains unchanged.
+- **Requirements** → New JD draft → choose a client, paste a JD and select Extract JD details. Check missing terms, review the suggested values and submit for management approval. Edits you made take precedence. The budget stays in the source JD. No placement rates are set.
+- **Requirements** or **Delivery** → open a draft or active role and choose Check candidate pool. The estimate uses structured skill tags, role requirements and minimum total experience where available. It excludes previous submissions for that role. The second range covers matching candidates reporting availability within 30 days and confirmed in the last 30 days. The lowest range includes zero. Ask recruitment to check the CV and availability before promising delivery.
+- **Business analytics** shows recurring losses and repeat hiring against the chosen period and filters. Similar unambiguous reasons are grouped by wording. Open a card to review the original reasons. Missing reasons are shown separately.
+
+### Data handling
+
+Opening a dashboard makes no model calls. The existing standard ATS model is used on request. Remove personal or confidential details from pasted text before requesting assistance. Basic contact masking cannot detect every name or sensitive detail in prose. Use **Use local checks only** on a JD or meeting to avoid transmitting any text to the model. Account briefs and drafts use a limited set of operational indicators and technology labels. The model does not receive candidate profiles, the account directory, agreement files or the finance ledger. Candidate pool checks, risk alerts and business patterns run locally. If the model is unavailable or returns unusable content, the tool identifies the local fallback.
+
+Access follows current account visibility, including team changes. The server checks access again after model requests. On-demand assistance has a per-user limit of 15 requests per minute and two concurrent requests per running server process. Suggestions alone make no database changes.
+
 ## Release and recovery
 
 The release adds no database migrations or automatic assignments. Target and agreement records are saved on explicit actions in separate SQLite RuntimeState entries. The standard release backup covers them. A code rollback can redeploy the previous release without dropping these entries. Do not restore an older database over newer recruitment activity for a frontend rollback.

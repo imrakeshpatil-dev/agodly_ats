@@ -52,7 +52,9 @@ const commands = z.discriminatedUnion("action", [
     action: z.literal("draft"), accountId, title: name.max(140), jdText: z.string().trim().min(1).max(30000),
     jobType: z.enum(["C2C","C2H","FTE"]), openings: z.number().int().min(1).max(10000),
     workMode: z.enum(["REMOTE","HYBRID","ONSITE"]), location: short,
-    requiredSkills: z.array(name.max(80)).max(30)
+    requiredSkills: z.array(name.max(80)).max(30),
+    minExperience: z.number().min(0).max(80).optional(), maxExperience: z.number().min(0).max(80).optional(),
+    workingHours: z.string().trim().max(120).optional()
   }),
   z.strictObject({
     action: z.literal("feedback"), accountId, jobId: name, text: note,
@@ -272,7 +274,8 @@ async function apply(tx: Prisma.TransactionClient, app: AppState, state: State, 
       await tx.client.upsert({ where: { id: account.clientId }, update: {}, create: { id: account.clientId, name: account.name } });
       const job = await jobService.createBusinessRequirementDraft(tx, {
         title: cmd.title, jdText: cmd.jdText, jobType: cmd.jobType, openings: cmd.openings, clientId: account.clientId,
-        workMode: cmd.workMode, location: cmd.location, primaryTimeZone: "Asia/Kolkata", requiredSkills: cmd.requiredSkills
+        workMode: cmd.workMode, location: cmd.location, primaryTimeZone: "Asia/Kolkata", requiredSkills: cmd.requiredSkills,
+        minExperience: cmd.minExperience, maxExperience: cmd.maxExperience, workingHours: cmd.workingHours
       }, actor);
       log(account.id, "Requirement", job.title + " · Sent for management approval",job.id);
       break;
@@ -287,6 +290,36 @@ async function apply(tx: Prisma.TransactionClient, app: AppState, state: State, 
   }
 }
 
+async function workspace(tx: Prisma.TransactionClient, actor: AuthUser) {
+  if (!executive(actor.role) && !isBDRole(actor.role)) forbidden();
+  const appRecord = await tx.runtimeState.findUnique({ where: { key: "app-state" } });
+  if (!appRecord?.value) throw new AppError("ATS client directory unavailable.",503);
+  const app = appRecord.value as AppState;
+  const access = directory(app,actor);
+  const saved = await tx.runtimeState.findUnique({ where: { key: stateKey } });
+  const state = (saved?.value ?? {
+    accounts: [], tasks: [], events: [], settings: { submissionHours: 24, feedbackHours: 48, dormantDays: 30, renewalDays: 30 }
+  }) as unknown as State;
+  return { app, access, state, accounts: withClients(state, app.clients ?? []) };
+}
+
+// Scope before looking up any requirement. This transaction ends before a model is called.
+export async function readBDAccount<T>(actor: AuthUser, id: string, read: (
+  tx: Prisma.TransactionClient, account: Pick<Account, "id" | "clientId" | "stage">,
+  history: () => Promise<Awaited<ReturnType<typeof bdDelivery>>["requirements"]>
+) => Promise<T>) {
+  return prisma.$transaction(async tx => {
+    const {app, access, state, accounts} = await workspace(tx, actor);
+    const account = accounts.get(id);
+    if (!account || !access.visible(account)) unavailable();
+    const { clientId, stage } = account;
+    const scope = { id, clientId, stage };
+    return read(tx, scope, async () => (await bdDelivery(
+      tx, [scope], app, state.events.filter(e => e.accountId === id)
+    )).requirements);
+  }, { timeout: 15000 });
+}
+
 export async function businessDevelopment(actor: AuthUser, body?: unknown) {
   if (!executive(actor.role) && !isBDRole(actor.role)) forbidden();
   const action = body && typeof body === "object" ? (body as Row).action : undefined;
@@ -299,15 +332,7 @@ export async function businessDevelopment(actor: AuthUser, body?: unknown) {
     throw new AppError(field ? "Check the value for " + field + "." : "Check the fields and try again.",400);
   }
   return prisma.$transaction(async tx => {
-    const appRecord = await tx.runtimeState.findUnique({ where: { key: "app-state" } });
-    if (!appRecord?.value) throw new AppError("ATS client directory unavailable.",503);
-    const app = appRecord.value as AppState;
-    const access = directory(app,actor);
-    const saved = await tx.runtimeState.findUnique({ where: { key: stateKey } });
-    const state = (saved?.value ?? {
-      accounts: [], tasks: [], events: [], settings: { submissionHours: 24, feedbackHours: 48, dormantDays: 30, renewalDays: 30 }
-    }) as unknown as State;
-    const accounts = withClients(state,app.clients ?? []);
+    const { app, access, state, accounts } = await workspace(tx, actor);
     if (parsed) {
       await apply(tx,app,state,accounts,actor,access,parsed.data);
       const value = JSON.parse(JSON.stringify(state)) as Prisma.InputJsonValue;

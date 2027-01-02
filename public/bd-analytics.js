@@ -266,7 +266,8 @@
     const losses = panel("Lost opportunities", "Losses by date of stage change. Select a reason to see the accounts.",
       lost.length ? demand(groups(lost, r => r.reason), lost.length) : empty("No losses recorded in this period."));
     const pair = (a,b) => `<div class="bd-split">${a}${b}</div>`;
-    return header + metrics + pair(history, growth) + pair(generation, fulfilment) +
+    const patterns = globalThis.AgodlyBDInsights?.analytics(jobs, lost, drill, source.lost.filter(r => inside(r.date, prior)));
+    return header + metrics + (patterns || "") + pair(history, growth) + pair(generation, fulfilment) +
       breakdown("Client contribution", "Share of generated requirements. Joins include older roles.", "accountId", company) +
       breakdown("BD performance", "Owner at the time of business generation. Unassigned and previous owners are outside active team targets.", "owner", member) +
       pair(retention, quiet) + pair(skillsChart, types) + losses +

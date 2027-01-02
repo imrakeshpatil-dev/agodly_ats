@@ -1,0 +1,31 @@
+.bd-workspace .bi-panel > .bd-head { margin-bottom: .65rem; }
+.bd-workspace .bi-panel h2 { font-size: 1.06rem; }
+.bd-workspace .bi-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 232px), 1fr));
+  gap: .65rem;
+}
+.bd-workspace .bi-card {
+  display: grid;
+  min-width: 0;
+  gap: .2rem;
+  align-content: start;
+  border: 1px solid color-mix(in srgb, var(--tone) 23%, var(--bd-border));
+  background: linear-gradient(115deg, color-mix(in srgb, var(--tone) 8%, var(--bd-inset)), var(--bd-inset));
+  padding: .7rem .85rem;
+}
+.bd-workspace .bi-card:is(:hover,:focus-visible) { border-color: var(--tone); }
+.bd-workspace .bi-card .bi-tag {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .3rem;
+  color: var(--tone);
+  font-size: .77rem;
+  font-weight: 700;
+}
+.bd-workspace .bi-card strong { font-size: .93rem; }
+@media print {
+  .bd-workspace .bi-card { background: white; border-color: #b6bfcb; break-inside: avoid; }
+  .bd-workspace .bi-tag [aria-hidden] { display: none; }
+}

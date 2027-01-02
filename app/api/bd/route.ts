@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { authenticateRequest, errorResponse } from "@/lib/server/http";
 import { AppError } from "@/lib/server/middleware/error.middleware";
+import { assistBD } from "@/lib/server/services/bd-assist";
 import { businessDevelopment } from "@/lib/server/services/business-development";
 
 async function serve(request: Request, write: boolean) {
@@ -14,7 +15,9 @@ async function serve(request: Request, write: boolean) {
       body = await request.json().catch(() => null);
       if (!body) throw new AppError("Invalid request.", 400);
     }
-    const data = await businessDevelopment(session.user, body);
+    const data = (body as {action?: unknown} | undefined)?.action === "assist"
+      ? await assistBD(session.user, body)
+      : await businessDevelopment(session.user, body);
     return NextResponse.json({ success: true, data }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const response = errorResponse(error);
