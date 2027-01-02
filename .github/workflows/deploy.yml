@@ -19,6 +19,8 @@ on:
           - audit
           - backup
           - deploy
+          - rollback-check
+          - verify-shared-requirements
 
 concurrency:
   group: production-deploy
@@ -191,3 +193,64 @@ jobs:
             test "$ready" = "1"
             echo ""
             echo "Deploy OK: $(git rev-parse HEAD)"
+
+  rollback-check:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Rehearse recovery from the verified release backup
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          script_stop: true
+          script: |
+            set -e
+            umask 077
+            export NVM_DIR="$HOME/.nvm"
+            . "$NVM_DIR/nvm.sh"
+            cd ~/htdocs/admin.agodly.com
+            set -a
+            . ./.env
+            set +a
+            release_root="$AGODLY_DATA_DIR/release-backups"
+            release_dir="$release_root/$(cat "$release_root/LATEST")"
+            (cd "$release_dir" && sha256sum -c SHA256SUMS)
+            previous_commit=$(cat "$release_dir/git-commit.txt")
+            git cat-file -e "$previous_commit^{commit}"
+            test "$(git rev-parse HEAD)" = "$previous_commit"
+            backup=$(sed -n 's/^Verified SQLite backup created: \(.*\) ([0-9]* bytes)$/\1/p' "$release_dir/database-backup.log")
+            test -n "$backup" && test -s "$backup"
+            scratch=$(mktemp -d)
+            trap 'rm -rf "$scratch"' EXIT
+            cp "$backup" "$scratch/restore.sqlite"
+            tar -xzf "$release_dir/resumes.tar.gz" -C "$scratch"
+            test -d "$scratch/resumes"
+            node -e 'const D=require("better-sqlite3"),db=new D(process.argv[1],{readonly:true,fileMustExist:true});if(db.pragma("integrity_check",{simple:true})!=="ok")process.exit(1);for(const table of ["RuntimeState","Job","Client"])db.prepare("SELECT 1 FROM "+table+" LIMIT 1").get();db.close()' "$scratch/restore.sqlite"
+            echo "Rollback commit verified: $previous_commit"
+            echo "Backup database and resumes restored successfully to an isolated directory"
+            curl -fsS http://127.0.0.1:3000/ready
+
+  verify-shared-requirements:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'verify-shared-requirements'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate shared requirements through the production HTTPS endpoint
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          script_stop: true
+          script: |
+            set -e
+            export NVM_DIR="$HOME/.nvm"
+            . "$NVM_DIR/nvm.sh"
+            cd ~/htdocs/admin.agodly.com
+            set -a
+            . ./.env
+            set +a
+            node scripts/verify-production-shared-requirements.mjs
