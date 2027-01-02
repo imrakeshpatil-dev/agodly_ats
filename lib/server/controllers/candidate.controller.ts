@@ -11,6 +11,7 @@ import { isFounderRole } from "../services/auth.service";
 import { appStateStoreService } from "../services/app-state-store.service";
 import { authorizationService, type AuthorizationContext } from "../services/authorization.service";
 import { candidateStoreService } from "../services/candidate-store.service";
+import { preventLegacySharedSubmission } from "../services/requirement-submissions";
 import { attachMissingCV } from "../services/missing-cv.service";
 import { candidateResumeService } from "../services/candidate-resume.service";
 import { candidateDecisionAuditService } from "../services/candidate-decision-audit.service";
@@ -141,6 +142,8 @@ export const createCandidate = async (req: Request, res: Response): Promise<void
   if (!candidateInput.name.trim()) {
     throw new AppError("Candidate name is required", 400);
   }
+
+  await checkSharedSubmissionPatch("", candidateInput.stage, candidateInput.jobId, candidateInput.parsedData);
 
   const matches = await candidateStoreService.findPotentialMatches(candidateInput);
   if (matches.length) {
@@ -418,6 +421,15 @@ export const updateCandidateProfile = async (req: Request, res: Response): Promi
       actor: authUser
     });
   }
+
+  const previouslySubmitted = new Set(getSubmissionJobIds(existingCandidate.parsedData));
+  const nextStage = patch.stage || existingCandidate.stage;
+  const nextJob = patch.jobId ?? existingCandidate.jobId;
+  const linkedStageJob = REQUIREMENT_SUBMISSION_STAGES.has(nextStage) &&
+    (nextStage !== existingCandidate.stage || nextJob !== existingCandidate.jobId) ? nextJob : undefined;
+  const changedSubmissionJobs = getSubmissionJobIds(patch.parsedData).filter(id => !previouslySubmitted.has(id));
+  if (linkedStageJob) changedSubmissionJobs.push(linkedStageJob);
+  await preventLegacySharedSubmission(candidateId, changedSubmissionJobs, nextStage === "Submitted" ? linkedStageJob : undefined);
 
   const candidate = await candidateStoreService.updateCandidateProfile(candidateId, patch);
   if (authUser) {
@@ -732,6 +744,22 @@ const toOptionalParsingStatus = (value: unknown): "PENDING" | "COMPLETED" | "FAI
   }
   throw new AppError("parsingStatus must be one of PENDING, COMPLETED, FAILED", 400);
 };
+
+function getSubmissionJobIds(data: Record<string, unknown> | null | undefined): string[] {
+  const records = data?.submissions;
+  if (!Array.isArray(records)) return [];
+  return records.map(record => typeof record?.jobId === "string" ? record.jobId.trim() : "").filter(Boolean);
+}
+
+const REQUIREMENT_SUBMISSION_STAGES = new Set(["Submitted", "Client Review", "Interview", "Offer", "Onboarded"]);
+
+async function checkSharedSubmissionPatch(
+  candidateId: string, stage: string, jobId: string, data: Record<string, unknown> | null | undefined
+) {
+  const jobs = getSubmissionJobIds(data);
+  if (jobId && REQUIREMENT_SUBMISSION_STAGES.has(stage)) jobs.push(jobId);
+  await preventLegacySharedSubmission(candidateId, jobs, stage === "Submitted" ? jobId : undefined);
+}
 
 const getOriginalResumeFileName = (candidate: CandidateRecord): string => {
   const parsedData = candidate.parsedData || {};

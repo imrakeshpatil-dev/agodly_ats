@@ -57,23 +57,26 @@ class JobService {
     this.assertWritable(context.user);
     await this.ensureLegacyJobsImported();
 
-    const defaultOwnerUserId = context.user.id;
-    const normalized = normalizeJobInput(input, { defaultOwnerUserId });
-    this.assertCanUseVisibilityScope(context, normalized.visibilityScope);
-    await this.ensureClientReference(normalized.clientId);
-    const assignedRecruiterId = normalized.assignedRecruiterId || defaultOwnerUserId;
-    this.assertCanAssign(context, assignedRecruiterId);
-    const now = new Date();
+    if (!context.activeRecruitmentMember && !context.activeRequirementManager) {
+      throw new AppError("An active recruitment or management account is required", 403);
+    }
+    if (normalizeJobStatus(input.status) !== "DRAFT") {
+      throw new AppError("Save the requirement as a draft for management approval", 409);
+    }
+    const normalized = normalizeJobInput({
+      ...input, ownerUserId: context.user.id, status: "DRAFT", visibilityScope: "RECRUITMENT_TEAM"
+    }, { defaultOwnerUserId: context.user.id });
+    await this.ensureClientReference(normalized.clientId, true);
 
     const job = await prisma.$transaction(async (tx) => {
       const created = await tx.job.create({
         data: {
           ...toPrismaJobData(normalized),
           referenceNo: createReferenceNumber(),
-          assignedRecruiterId,
+          assignedRecruiterId: null,
           createdByUserId: context.user.id,
           updatedByUserId: context.user.id,
-          openedAt: normalized.status === "ACTIVE" ? now : null
+          openedAt: null
         }
       });
       await tx.jobAudit.create({
@@ -99,20 +102,28 @@ class JobService {
       throw new AppError("Use the job status endpoint to change status", 409);
     }
 
-    const normalized = normalizeJobInput({ ...existingRecord, ...input, status: existing.status }, {
+    const shared = existing.visibilityScope === "RECRUITMENT_TEAM";
+    if (input.visibilityScope === "RECRUITMENT_TEAM" && !shared) {
+      throw new AppError("Create a shared draft for management approval", 409);
+    }
+    const normalized = normalizeJobInput({
+      ...existingRecord, ...input, status: existing.status,
+      ...(shared ? { visibilityScope: existing.visibilityScope, ownerUserId: existing.ownerUserId, assignedRecruiterId: null } : {})
+    }, {
       existingStatus: existing.status,
       defaultOwnerUserId: existing.ownerUserId || context.user.id
     });
     if (normalized.visibilityScope !== existing.visibilityScope) {
       this.assertCanUseVisibilityScope(context, normalized.visibilityScope);
     }
-    await this.ensureClientReference(normalized.clientId);
-    const assignedRecruiterId = normalized.assignedRecruiterId || existing.assignedRecruiterId || context.user.id;
-    this.assertCanAssign(context, assignedRecruiterId);
+    await this.ensureClientReference(normalized.clientId, shared);
+    const assignedRecruiterId = shared ? null : normalized.assignedRecruiterId || existing.assignedRecruiterId || context.user.id;
+    if (assignedRecruiterId) this.assertCanAssign(context, assignedRecruiterId);
     const data = { ...toPrismaJobData(normalized), assignedRecruiterId, updatedByUserId: context.user.id };
     const changes = diffRecord(existingRecord, { ...existingRecord, ...serializeWriteData(data) });
 
     const job = await prisma.$transaction(async (tx) => {
+      await this.requireCurrentVersion(tx, existing);
       const updated = await tx.job.update({ where: { id: jobId }, data });
       await tx.jobAudit.create({ data: auditData(updated, context.user, "UPDATED", existing.status, updated.status, null, changes) });
       return updated;
@@ -122,10 +133,28 @@ class JobService {
     return serializeJob(job);
   }
 
-  async changeStatus(context: AuthorizationContext, jobId: string, statusInput: unknown, reasonInput: unknown): Promise<JobRecord> {
+  async changeStatus(context: AuthorizationContext, jobId: string, statusInput: unknown, reasonInput: unknown, reviewedRevision?: unknown): Promise<JobRecord> {
     this.assertWritable(context.user);
     const existing = await this.requireEditableJob(context, jobId);
     const nextStatus = assertJobStatusTransition(existing.status, statusInput);
+    if (nextStatus === existing.status) return serializeJob(existing);
+    const shared = existing.visibilityScope === "RECRUITMENT_TEAM";
+    const activating = nextStatus === "ACTIVE";
+    const approving = activating && shared && (!existing.approvedAt || existing.status === "DRAFT");
+    if (shared && !context.activeRequirementManager) {
+      throw new AppError("Management approval is required to change shared requirement status", 403);
+    }
+    if (approving && reviewedRevision !== existing.updatedAt.toISOString()) {
+      throw new AppError("Review the latest version of this requirement before approval.", 409);
+    }
+    if (activating && (shared || existing.status === "DRAFT")) {
+      if (!context.activeRequirementManager) throw new AppError("Management approval is required", 403);
+      const requirement = normalizeJobInput({ ...serializeJob(existing), status: "ACTIVE" });
+      const client = await prisma.client.findUnique({ where: { id: requirement.clientId! }, select: { id: true, notes: true } });
+      if (!client || (shared && (client.notes?.includes("preserve a legacy job-to-client reference") || client.notes?.includes("preserve the ATS job-to-client reference")))) {
+        throw new AppError("Select an existing client before activating this requirement", 400);
+      }
+    }
     const reason = String(reasonInput || "").trim().slice(0, 500) || null;
     if (STATUS_REASON_REQUIRED.has(nextStatus) && !reason) {
       throw new AppError(`A reason is required when changing a job to ${nextStatus.replace(/_/g, " ").toLowerCase()}`, 400);
@@ -134,10 +163,12 @@ class JobService {
     const isClosed = nextStatus === "CLOSED" || nextStatus === "FILLED" || nextStatus === "CANCELLED";
 
     const job = await prisma.$transaction(async (tx) => {
+      await this.requireCurrentVersion(tx, existing);
       const updated = await tx.job.update({
         where: { id: jobId },
         data: {
           status: nextStatus,
+          ...(approving ? { approvedAt: now, approvedByUserId: context.user.id } : {}),
           statusReason: reason,
           updatedByUserId: context.user.id,
           openedAt: nextStatus === "ACTIVE" ? existing.openedAt || now : existing.openedAt,
@@ -146,7 +177,7 @@ class JobService {
         }
       });
       await tx.jobAudit.create({
-        data: auditData(updated, context.user, nextStatus === "ARCHIVED" ? "ARCHIVED" : "STATUS_CHANGED", existing.status, nextStatus, reason, {
+        data: auditData(updated, context.user, approving ? "APPROVED" : nextStatus === "ARCHIVED" ? "ARCHIVED" : "STATUS_CHANGED", existing.status, nextStatus, reason, {
           status: { from: existing.status, to: nextStatus }
         })
       });
@@ -180,10 +211,11 @@ class JobService {
     ]);
     const candidateCount = candidateRows.filter((candidate) => String(candidate.jobId || "") === jobId).length;
     const databaseCandidateCount = await prisma.candidate.count({ where: { jobId } });
-    const linkedCount = candidateCount + databaseCandidateCount + stateReferences.interviews + stateReferences.submissions;
+    const sharedSubmissionCount = await prisma.requirementSubmission.count({ where: { jobId } });
+    const linkedCount = candidateCount + databaseCandidateCount + stateReferences.interviews + stateReferences.submissions + sharedSubmissionCount;
     if (linkedCount > 0) {
       throw new AppError(
-        `Permanent deletion is blocked: ${candidateCount + databaseCandidateCount} candidate(s), ${stateReferences.submissions} submission(s), and ${stateReferences.interviews} interview(s) still reference this job. Archive it instead.`,
+        `Permanent deletion is blocked: ${candidateCount + databaseCandidateCount} candidate(s), ${stateReferences.submissions + sharedSubmissionCount} submission(s), and ${stateReferences.interviews} interview(s) still reference this job. Archive it instead.`,
         409
       );
     }
@@ -310,6 +342,13 @@ class JobService {
     }
   }
 
+  private async requireCurrentVersion(tx: Prisma.TransactionClient, existing: Job): Promise<void> {
+    const current = await tx.job.findUnique({ where: { id: existing.id }, select: { updatedAt: true, status: true } });
+    if (!current || current.updatedAt.getTime() !== existing.updatedAt.getTime() || current.status !== existing.status) {
+      throw new AppError("This requirement changed. Refresh before saving.", 409);
+    }
+  }
+
   private async requireJob(jobId: string): Promise<Job> {
     await this.ensureLegacyJobsImported();
     const job = await prisma.job.findUnique({ where: { id: String(jobId || "").trim() } });
@@ -338,17 +377,18 @@ class JobService {
     await this.legacyImportInFlight;
   }
 
-  private async ensureClientReference(clientId: string | null): Promise<void> {
+  private async ensureClientReference(clientId: string | null, requireKnown = false): Promise<void> {
     if (!clientId) return;
     const existing = await prisma.client.findUnique({ where: { id: clientId }, select: { id: true } });
     if (existing) return;
     const clients = await appStateStoreService.getClients();
     const legacy = clients.find((client) => String(client.id || "").trim() === clientId);
+    if (requireKnown && !legacy) throw new AppError("Select an existing client", 400);
     await prisma.client.create({
       data: {
         id: clientId,
         name: String(legacy?.name || `Legacy client ${clientId}`).trim().slice(0, 140),
-        notes: "Created to preserve the ATS job-to-client reference."
+        notes: legacy ? null : "Created to preserve the ATS job-to-client reference."
       }
     });
   }
@@ -507,6 +547,8 @@ const serializeJob = (job: Job): JobRecord => ({
   ctcNotDisclosed: job.compensationUndisclosed,
   priority: job.priority,
   visibilityScope: job.visibilityScope,
+  approvedAt: job.approvedAt?.toISOString() || "",
+  approvedByUserId: job.approvedByUserId || "",
   status: job.status,
   statusReason: job.statusReason || "",
   ownerUserId: job.ownerUserId || "",

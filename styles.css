@@ -5953,3 +5953,9 @@ html[data-density="compact"] .pipeline-col {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+.shared-requirements ul { padding: 0; margin: .75rem 0 0; list-style: none; }
+.shared-requirements li {
+  display: flex; flex-wrap: wrap; justify-content: space-between;
+  align-items: center; gap: .65rem; padding: .65rem 0; border-top: 1px solid var(--line);
+}

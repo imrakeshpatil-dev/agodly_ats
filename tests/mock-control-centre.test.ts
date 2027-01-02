@@ -24,7 +24,7 @@ test("Phase E executive control centre", async t => {
     assert.ok(sql);
     await prisma.$executeRawUnsafe(sql);
   }
-  for (const migration of ["20260824120000_secure_jobs_api", "20260901093000_add_job_visibility_scope"]) {
+  for (const migration of ["20260824120000_secure_jobs_api", "20260901093000_add_job_visibility_scope", "20270102120000_shared_requirements"]) {
     const sql = await readFile("prisma/migrations/" + migration + "/migration.sql", "utf8");
     for (const statement of sql.match(/ALTER TABLE "Job" ADD COLUMN [^;]*;/g) || []) await prisma.$executeRawUnsafe(statement);
   }

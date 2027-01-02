@@ -84,6 +84,8 @@ model Job {
   statusReason           String?
   ownerUserId            String?
   assignedRecruiterId    String?
+  approvedByUserId       String?
+  approvedAt             DateTime?
   createdByUserId        String?
   updatedByUserId        String?
   openedAt               DateTime?
@@ -94,12 +96,33 @@ model Job {
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
   client                 Client?   @relation(fields: [clientId], references: [id])
+  requirementSubmissions RequirementSubmission[]
 
   @@index([status, createdAt])
   @@index([clientId])
   @@index([assignedRecruiterId])
   @@index([visibilityScope])
   @@index([archivedAt])
+}
+
+model RequirementSubmission {
+  id                      String   @id @default(cuid())
+  jobId                   String
+  candidateId             String
+  candidateOwnerUserId    String?
+  candidateAssigneeUserId String?
+  submittedByUserId       String
+  submittedByName         String
+  emailKey                String?
+  phoneKey                String?
+  submittedAt             DateTime @default(now())
+  job                     Job      @relation(fields: [jobId], references: [id], onDelete: Restrict)
+
+  @@unique([jobId, candidateId])
+  @@unique([jobId, emailKey])
+  @@unique([jobId, phoneKey])
+  @@index([submittedByUserId, submittedAt])
+  @@index([candidateId])
 }
 
 model JobAudit {

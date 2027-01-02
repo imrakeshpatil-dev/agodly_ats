@@ -9,6 +9,7 @@ import { appStateStoreService } from "../services/app-state-store.service";
 import { isFounderRole, type AuthUser } from "../services/auth.service";
 import { authorizationService } from "../services/authorization.service";
 import { candidateStoreService } from "../services/candidate-store.service";
+import { listRequirementSubmissions } from "../services/requirement-submissions";
 import { jobService } from "../services/job.service";
 import type { CandidateRecord } from "../types/candidate";
 import { AppStateStorePayload } from "../types/app-state";
@@ -89,7 +90,7 @@ export const syncBootstrapState = async (req: Request, res: Response): Promise<v
 
 const buildBootstrapSnapshot = async (authUser: AuthUser) => {
   const founder = isFounderRole(authUser.role);
-  const context = await authorizationService.createContext(authUser);
+  const context = await authorizationService.currentRequirementContext(authUser);
   const candidates = await candidateStoreService.getCandidatesForContext(context);
   const snapshot = await appStateStoreService.getSnapshot(candidates, {
     bulkUploadOwnerId: founder ? undefined : authUser.id
@@ -101,7 +102,8 @@ const buildBootstrapSnapshot = async (authUser: AuthUser) => {
     data.bulkUpload = includeOwnedUploadCandidates(data.bulkUpload, candidates, authUser);
   }
 
-  return data;
+  const requirementSubmissions = await listRequirementSubmissions(authUser);
+  return { ...data, requirementSubmissions };
 };
 
 const includeOwnedUploadCandidates = (

@@ -11,6 +11,8 @@ export interface AuthorizationContext {
   user: AuthUser;
   visibleUserIds: Set<string>;
   visibleAliases: Set<string>;
+  activeRecruitmentMember?: boolean;
+  activeRequirementManager?: boolean;
   reportingManagerUserIds?: Set<string>;
   reportingManagerAliases?: Set<string>;
 }
@@ -28,6 +30,11 @@ type AtsRecord = Record<string, unknown>;
 class AuthorizationService {
   private readonly auditStateKey = "authorization-audit-v1";
 
+  async currentRequirementContext(user: AuthUser): Promise<AuthorizationContext> {
+    const state = await runtimeStateService.get<{ users?: AtsRecord[] }>("app-state");
+    return this.contextFromUsers(user, Array.isArray(state?.users) ? state.users : []);
+  }
+
   async createContext(user: AuthUser): Promise<AuthorizationContext> {
     return this.contextFromUsers(user, await appStateStoreService.getUsers());
   }
@@ -38,6 +45,15 @@ class AuthorizationService {
     const visibleAliases = new Set<string>(ownAliases);
     const reportingManagerUserIds = new Set<string>();
     const reportingManagerAliases = new Set<string>();
+
+    const accounts = users.filter(record => normalize(record.id) === normalize(user.id));
+    const account = accounts[0];
+    const role = normalize(account?.role) === "md" ? "managing director" : normalize(account?.role);
+    const activeAccount = accounts.length === 1 && normalize(account.status) === "active" &&
+      normalize(account.email) === normalize(user.email) && role === normalize(user.role);
+    const activeRecruitmentMember = activeAccount && ["Recruiter", "TA Manager"].includes(user.role);
+    const activeRequirementManager = activeAccount && ["CEO", "Managing Director", "TA Manager"].includes(user.role);
+    const requirementPermissions = { activeRecruitmentMember, activeRequirementManager };
 
     users
       .filter((record) => userMatchesAliases(record, ownAliases))
@@ -57,7 +73,7 @@ class AuthorizationService {
 
     if (isFounderRole(user.role)) {
       users.forEach((record) => addUserIdentity(record, visibleUserIds, visibleAliases));
-      return { user, visibleUserIds, visibleAliases, reportingManagerUserIds, reportingManagerAliases };
+      return { user, visibleUserIds, visibleAliases, reportingManagerUserIds, reportingManagerAliases, ...requirementPermissions };
     }
 
     if (user.role === "TA Manager") {
@@ -69,7 +85,7 @@ class AuthorizationService {
       });
     }
 
-    return { user, visibleUserIds, visibleAliases, reportingManagerUserIds, reportingManagerAliases };
+    return { user, visibleUserIds, visibleAliases, reportingManagerUserIds, reportingManagerAliases, ...requirementPermissions };
   }
 
   canViewCandidate(context: AuthorizationContext, candidate: CandidateRecord): boolean {
@@ -116,6 +132,14 @@ class AuthorizationService {
   }
 
   canViewJob(context: AuthorizationContext, job: AtsRecord): boolean {
+    if (normalize(job.visibilityScope) === "recruitment_team") {
+      if (context.activeRequirementManager) return true;
+      if (!context.activeRecruitmentMember) return false;
+      if (normalize(job.status) === "draft" || !job.approvedAt) {
+        return normalize(job.createdByUserId) === normalize(context.user.id);
+      }
+      return true;
+    }
     if (isFounderRole(context.user.role)) return true;
     if (normalize(job.visibilityScope) === "organization") return true;
     if (normalize(job.visibilityScope) === "direct_team" && this.isJobOwnedByReportingManager(context, job)) return true;
@@ -126,6 +150,10 @@ class AuthorizationService {
   }
 
   canEditJob(context: AuthorizationContext, job: AtsRecord): boolean {
+    if (normalize(job.visibilityScope) === "recruitment_team") {
+      return Boolean(context.activeRequirementManager || (context.activeRecruitmentMember &&
+        normalize(job.status) === "draft" && normalize(job.createdByUserId) === normalize(context.user.id)));
+    }
     if (isFounderRole(context.user.role)) return true;
     if (context.user.role === "Viewer") return false;
     const assignedIds = collectIdentityValues(job, ["ownerUserId", "assignedRecruiterId", "recruiterId", "assignedUserId"]);
@@ -161,9 +189,11 @@ class AuthorizationService {
 
   scopeAppState(context: AuthorizationContext, snapshot: AppStateSnapshot): AppStateSnapshot {
     if (isFounderRole(context.user.role)) {
-      if (this.canViewRevenue(context)) return snapshot;
+      const jobs = snapshot.jobs.filter(job => this.canViewJob(context, job));
+      if (this.canViewRevenue(context)) return { ...snapshot, jobs };
       return {
         ...snapshot,
+        jobs,
         users: snapshot.users.map((user) => omitFields(user, ["revenueTarget"])),
         placements: snapshot.placements.map((placement) =>
           omitFields(placement, ["revenue", "cost", "margin", "billingRate", "ctc", "monthlyRevenue", "monthlyCost", "oneTimeRevenue", "oneTimeCost", "recognitionDate", "closureDate", "rateHistory", "actualWorkedDaysByMonth"])

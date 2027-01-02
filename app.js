@@ -388,6 +388,8 @@ const ui = {
   intake: null,
   cvFolder: null,
   missingCVs: null,
+  requirementsLiveStatus: "Connecting…",
+  requirementSubmitting: false,
   driveBackup: false,
   driveCounts: null,
   driveDiscoveryEnabled: false,
@@ -780,6 +782,14 @@ function onSectionClick(event) {
   if (!actionNode) return;
 
   const action = actionNode.dataset.action;
+  if (action === "open-requirement-submit") {
+    openRequirementSubmission(actionNode.dataset.jobId, actionNode.dataset.candidateId || "");
+    return;
+  }
+  if (action === "approve-requirement") {
+    void changeJobStatusViaApi(actionNode.dataset.jobId, "ACTIVE");
+    return;
+  }
   if (action === "missing-cv-refresh") return void loadMissingCVs();
   if (action === "missing-cv-attach") return void attachMissingCandidateCV();
   if (action === "missing-cv-cancel") {
@@ -1368,11 +1378,6 @@ function onSectionClick(event) {
 
   if (action === "save-job-draft") {
     void submitJobDraft("DRAFT");
-    return;
-  }
-
-  if (action === "create-job-publish") {
-    void submitJobDraft("ACTIVE");
     return;
   }
 
@@ -3553,6 +3558,7 @@ function renderDashboardSection() {
   const commandCenter = getOperationalCommandCenter(candidates, jobs);
 
   return `
+    ${renderSharedRequirements()}
     <section class="panel command-hero">
       <div>
         <p class="panel-kicker">${isFounder ? "Founder Command Center" : "Recruiter Workbench"}</p>
@@ -4930,6 +4936,181 @@ function renderClientsSection() {
   `;
 }
 
+function isSharedRequirement(job) {
+  return job?.visibilityScope === "RECRUITMENT_TEAM";
+}
+
+function canManageRequirements() {
+  return ["CEO", "Managing Director", "TA Manager"].includes(normalizeUserRole(getCurrentUser()?.role));
+}
+
+function canRecordRequirementSubmission() {
+  return ["TA Manager", "Recruiter"].includes(normalizeUserRole(getCurrentUser()?.role));
+}
+
+function isSharedRequirementOpen(job) {
+  return isSharedRequirement(job) && Boolean(job.approvedAt) && normalizeJobStatus(job.status) === "ACTIVE";
+}
+
+function renderSharedRequirements() {
+  const user = getCurrentUser();
+  if (!["CEO", "Managing Director", "TA Manager", "Recruiter"].includes(normalizeUserRole(user?.role))) return "";
+  const liveJobs = state.jobs.filter(job => isSharedRequirement(job) && job.approvedAt &&
+    ["ACTIVE", "PAUSED", "ON_HOLD"].includes(normalizeJobStatus(job.status)));
+  const drafts = canManageRequirements()
+    ? state.jobs.filter(job => isSharedRequirement(job) && normalizeJobStatus(job.status) === "DRAFT") : [];
+  const jobs = [...drafts, ...liveJobs];
+  return `<section class="panel shared-requirements">
+    <h2 class="panel-title">Shared requirements</h2>
+    <p class="panel-subtitle">${liveJobs.length} open · ${drafts.length ? drafts.length + " awaiting approval · " : ""}${ui.requirementsLiveStatus}</p>
+    ${jobs.length ? `<ul>${jobs.map(job => {
+      const submissions = (state.requirementSubmissions || []).filter(row => row.jobId === job.id);
+      const submitted = canManageRequirements() ? submissions.length : submissions.filter(row => row.submittedByUserId === user?.id).length;
+      const submissionLabel = canManageRequirements() ? "Submissions in your scope" : "Your submissions";
+      return `<li><div><strong>${escapeHtml(job.title)}</strong>
+        <div class="panel-subtitle">${escapeHtml(findById(state.clients, job.clientId)?.name || "")} · ${escapeHtml(displayJobStatus(job.status))}${submitted ? " · " + submissionLabel + " " + submitted : ""}</div></div>
+        <div class="table-actions">
+          ${normalizeJobStatus(job.status) === "DRAFT" ? `<button class="tool-btn" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Review draft</button><button class="tool-btn primary" data-action="approve-requirement" data-job-id="${escapeHtml(job.id)}">Approve and activate</button>` : ""}
+          ${canRecordRequirementSubmission() && isSharedRequirementOpen(job) ? `<button class="tool-btn" data-action="open-requirement-submit" data-job-id="${escapeHtml(job.id)}">Record submission</button>` : ""}
+        </div>
+      </li>`;
+    }).join("")}</ul>` : '<p class="empty">No shared requirements are open.</p>'}
+  </section>`;
+}
+
+function openRequirementSubmission(jobId, selectedCandidateId = "") {
+  const job = findById(state.jobs, jobId);
+  if (!canRecordRequirementSubmission() || !isSharedRequirementOpen(job)) return;
+  const candidates = state.candidates.filter(candidate => normalizeCandidateStatus(candidate.status) === "ACTIVE" &&
+    canCurrentUserAccessCandidate(candidate));
+  ensureRecordDialogMounted();
+  el.recordDialog.dataset.entity = "requirement-submission";
+  el.recordDialog.dataset.jobId = jobId;
+  el.recordDialogTitle.textContent = "Record submission · " + job.title;
+  el.recordFields.innerHTML = `<p class="panel-subtitle">Records the submission in ATS. This action sends no email.</p>
+    <label class="dialog-field"><span>Candidate</span><select name="candidateId" required>
+      <option value="">Choose a candidate</option>
+      ${candidates.sort((a,b) => a.name.localeCompare(b.name)).map(candidate => `<option value="${escapeHtml(candidate.id)}" ${selectedCandidateId === candidate.id ? "selected" : ""}>${escapeHtml([candidate.name, candidate.currentRole].filter(Boolean).join(" · "))}</option>`).join("")}
+    </select></label><p data-requirement-submit-error role="alert"></p>`;
+  el.recordDialog.showModal();
+}
+
+async function postRequirementSubmission(jobId, candidateId) {
+  const payload = await jobsApiRequest(`/api/jobs/${encodeURIComponent(jobId)}/submissions`, {
+    method: "POST", body: { candidateId }
+  });
+  if (!payload.submission) throw new Error("ATS did not return the saved submission.");
+}
+
+async function submitRequirementDialog(data) {
+  const jobId = el.recordDialog.dataset.jobId;
+  const errorNode = el.recordFields.querySelector("[data-requirement-submit-error]");
+  if (ui.requirementSubmitting || !jobId || !data.candidateId) return;
+  ui.requirementSubmitting = true;
+  const submit = el.recordForm.querySelector('button[type="submit"]');
+  if (submit) submit.disabled = true;
+  try {
+    await postRequirementSubmission(jobId, String(data.candidateId));
+    closeRecordDialog();
+    await hydrateStateFromBackend({ background: true });
+  } catch (error) {
+    if (errorNode) errorNode.textContent = error.message;
+  } finally {
+    ui.requirementSubmitting = false;
+    if (submit) submit.disabled = false;
+  }
+}
+
+let requirementStreamSession = "";
+let requirementStreamAbort = null;
+let requirementRevision = "";
+let requirementSnapshotVersion = 0;
+
+function startRequirementStream() {
+  const token = auth.token;
+  if (!token || requirementStreamSession === token || !canReadSharedRequirements()) return;
+  requirementStreamAbort?.abort();
+  const abort = new AbortController();
+  requirementStreamAbort = abort;
+  requirementStreamSession = token;
+  requirementRevision = "";
+  void readRequirementStream(token, abort.signal);
+}
+
+function canReadSharedRequirements() {
+  return canManageRequirements() || normalizeUserRole(getCurrentUser()?.role) === "Recruiter";
+}
+
+async function readRequirementStream(token, signal) {
+  while (!signal.aborted && token === auth.token) {
+    try {
+      const response = await fetch(buildApiUrl("/api/jobs/live"), {
+        headers: { Authorization: "Bearer " + token, Accept: "text/event-stream" },
+        cache: "no-store", signal
+      });
+      if (response.status === 401 || response.status === 403) {
+        state.jobs = state.jobs.filter(job => !isSharedRequirement(job));
+        state.requirementSubmissions = [];
+        ui.requirementsLiveStatus = "Access unavailable";
+        renderSection();
+        return;
+      }
+      if (!response.ok || !response.body) throw new Error("Live connection unavailable");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let initialSnapshot = true;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || signal.aborted || token !== auth.token) break;
+          buffer += decoder.decode(value, { stream: true });
+          let boundary;
+          while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+            const event = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            if (event.startsWith("event: access")) {
+              state.jobs = state.jobs.filter(job => !isSharedRequirement(job));
+              state.requirementSubmissions = [];
+              ui.requirementsLiveStatus = "Access unavailable";
+              renderSection();
+              return;
+            }
+            const match = event.match(/^event: requirements\ndata: ([a-f0-9]{64})$/);
+            if (!match || (!initialSnapshot && match[1] === requirementRevision)) continue;
+            const [snapshot, ledger] = await Promise.all([
+              jobsApiRequest("/api/jobs", { signal }),
+              jobsApiRequest("/api/jobs/submissions", { signal })
+            ]);
+            if (signal.aborted || token !== auth.token) return;
+            requirementRevision = match[1];
+            initialSnapshot = false;
+            if (Array.isArray(snapshot.data?.jobs)) {
+              state.jobs = normalizeJobs(snapshot.data.jobs);
+              if (Array.isArray(snapshot.data.clients)) state.clients = normalizeClients(snapshot.data.clients);
+              if (Array.isArray(ledger.submissions)) state.requirementSubmissions = ledger.submissions;
+              ui.requirementsLiveStatus = "Live";
+              requirementSnapshotVersion++;
+              if (ui.jobs.mode !== "create" && !ui.jobs.isSaving &&
+                  ["dashboard", "jobs", "team-dashboard", "recruiter-performance", "leaderboard"].includes(ui.activeSection)) {
+                render({ preserveScroll: true });
+              }
+            }
+          }
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+    } catch {
+      if (!signal.aborted && token === auth.token && ui.requirementsLiveStatus !== "Reconnecting") {
+        ui.requirementsLiveStatus = "Reconnecting";
+        if (ui.jobs.mode !== "create" && ["dashboard", "jobs"].includes(ui.activeSection)) renderSection();
+      }
+    }
+    if (!signal.aborted && token === auth.token) await new Promise(resolve => setTimeout(resolve, 2500));
+  }
+}
+
 function renderJobsSection() {
   if (ui.jobs.mode === "create") {
     return renderCreateJobSection();
@@ -4943,7 +5124,7 @@ function renderJobsListSection() {
   const jobsBeforeListFilters = filteredJobs();
   const activeJobs = jobsBeforeListFilters.filter((job) => normalizeJobStatus(job.status) === "ACTIVE").length;
   const openOpenings = jobsBeforeListFilters.reduce((total, job) => total + (normalizeJobStatus(job.status) === "ACTIVE" ? Number(job.openings || 0) : 0), 0);
-  const assignedJobs = jobsBeforeListFilters.filter((job) => String(job.assignedRecruiterId || "").trim()).length;
+  const sharedJobs = jobsBeforeListFilters.filter(isSharedRequirement).length;
   const hasLocalJobListFilters = Boolean(
     String(ui.jobs.search || "").trim() ||
     String(ui.jobs.statusFilter || "all").toLowerCase() !== "all" ||
@@ -4957,6 +5138,7 @@ function renderJobsListSection() {
   }
 
   return `
+    ${renderSharedRequirements()}
     ${renderJdCandidateMatchWorkspace()}
     ${renderHiringDemandInsights()}
 
@@ -4976,7 +5158,7 @@ function renderJobsListSection() {
       <div class="jobs-summary-strip" aria-label="Job summary">
         <span><strong>${activeJobs}</strong> active roles</span>
         <span><strong>${openOpenings}</strong> open positions</span>
-        <span><strong>${assignedJobs}</strong> recruiter-owned</span>
+        <span><strong>${sharedJobs}</strong> shared requirements</span>
       </div>
 
       <div class="jobs-filters">
@@ -5035,16 +5217,18 @@ function renderJobsListSection() {
                   return `
                     <tr class="jobs-table-row">
                       <td><div class="jobs-role-cell"><strong>${escapeHtml(job.title)}</strong><span>${escapeHtml(job.priority ? `${toTitleCase(String(job.priority).toLowerCase())} priority` : "Standard priority")}</span></div></td>
-                      <td><div class="jobs-client-cell"><strong>${escapeHtml(client?.name || "Unassigned")}</strong><span>${escapeHtml(owner?.name || "Owner not assigned")}</span></div></td>
+                      <td><div class="jobs-client-cell"><strong>${escapeHtml(client?.name || "Unassigned")}</strong><span>${escapeHtml(isSharedRequirement(job) ? "Recruitment team" : owner?.name || "Owner not assigned")}</span></div></td>
                       <td>
                         <strong>${escapeHtml(normalizeWorkModeLabel(job.workMode))}</strong>
                         <span class="jobs-cell-note">${escapeHtml(job.location || job.remoteScope || "-")}</span>
                         <span class="jobs-cell-note">${escapeHtml(job.primaryTimeZone || "No time zone")}</span>
                       </td>
                       <td>
-                        <select class="job-status-select" data-action="job-status-change" data-job-id="${escapeHtml(job.id)}" aria-label="Change status for ${escapeHtml(job.title)}">
-                          ${JOB_STATUS_OPTIONS.map((status) => `<option value="${status}" ${normalizeJobStatus(job.status) === status ? "selected" : ""}>${displayJobStatus(status)}</option>`).join("")}
-                        </select>
+                        ${isSharedRequirement(job) && (!canManageRequirements() || normalizeJobStatus(job.status) === "DRAFT")
+                          ? escapeHtml(normalizeJobStatus(job.status) === "DRAFT" ? "Awaiting approval" : displayJobStatus(job.status))
+                          : `<select class="job-status-select" data-action="job-status-change" data-job-id="${escapeHtml(job.id)}" aria-label="Change status for ${escapeHtml(job.title)}">
+                            ${JOB_STATUS_OPTIONS.map(status => `<option value="${status}" ${normalizeJobStatus(job.status) === status ? "selected" : ""}>${displayJobStatus(status)}</option>`).join("")}
+                          </select>`}
                       </td>
                       <td>${Number(job.openings || 0)}</td>
                       <td>${statusBadge(normalizeJobType(job.jobType))}</td>
@@ -5054,12 +5238,13 @@ function renderJobsListSection() {
                         <details class="job-actions-menu">
                           <summary class="tool-btn" aria-label="Actions for ${escapeHtml(job.title)}">Actions</summary>
                           <div class="job-actions-popover">
-                            <button type="button" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Edit job</button>
+                            ${!isSharedRequirement(job) || canManageRequirements() || normalizeJobStatus(job.status) === "DRAFT" ? `<button type="button" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Edit job</button>` : ""}
+                            ${isSharedRequirement(job) && canManageRequirements() && normalizeJobStatus(job.status) === "DRAFT" ? `<button type="button" data-action="approve-requirement" data-job-id="${escapeHtml(job.id)}">Approve and activate</button>` : ""}
                             <button type="button" data-action="run-job-ai-shortlist" data-job-id="${escapeHtml(job.id)}">AI shortlist</button>
                             <button type="button" data-action="view-job-audit" data-job-id="${escapeHtml(job.id)}">View history</button>
                             <button type="button" data-action="duplicate-job" data-job-id="${escapeHtml(job.id)}">Duplicate as draft</button>
                             <button type="button" data-action="build-job-candidate-pool" data-job-id="${escapeHtml(job.id)}">Build candidate pool</button>
-                            ${normalizeJobStatus(job.status) !== "ARCHIVED" ? `<button type="button" data-action="archive-job" data-job-id="${escapeHtml(job.id)}">Archive safely</button>` : ""}
+                            ${normalizeJobStatus(job.status) !== "ARCHIVED" && (!isSharedRequirement(job) || canManageRequirements()) ? `<button type="button" data-action="archive-job" data-job-id="${escapeHtml(job.id)}">Archive safely</button>` : ""}
                             ${canDeletePermanently ? `<button class="danger" type="button" data-action="delete-job-permanently" data-job-id="${escapeHtml(job.id)}">Delete permanently</button>` : ""}
                           </div>
                         </details>
@@ -5434,6 +5619,7 @@ function renderJobShortlistCandidate(result, job) {
       </div>` : ""}
       <div class="table-actions job-shortlist-actions">
         ${candidateId ? `<button class="tool-btn" type="button" data-action="open-job-shortlist-candidate" data-candidate-id="${escapeHtml(candidateId)}">Review candidate</button>` : ""}
+        ${candidateId && canRecordRequirementSubmission() && isSharedRequirementOpen(job) ? `<button class="tool-btn" data-action="open-requirement-submit" data-job-id="${escapeHtml(job.id)}" data-candidate-id="${escapeHtml(candidateId)}">Record submission</button>` : ""}
         ${job?.id ? `<button class="tool-btn primary" type="button" data-action="record-job-shortlist-decision" data-candidate-id="${escapeHtml(candidateId)}" data-job-id="${escapeHtml(job.id)}" data-decision="Shortlisted" ${canDecide ? "" : "disabled"}>Shortlist</button><button class="tool-btn" type="button" data-action="record-job-shortlist-decision" data-candidate-id="${escapeHtml(candidateId)}" data-job-id="${escapeHtml(job.id)}" data-decision="Hold" ${canDecide ? "" : "disabled"}>Hold</button><button class="tool-btn danger" type="button" data-action="record-job-shortlist-decision" data-candidate-id="${escapeHtml(candidateId)}" data-job-id="${escapeHtml(job.id)}" data-decision="Not a fit" ${canDecide ? "" : "disabled"}>Not a fit</button>` : ""}
       </div>
     </article>
@@ -5798,7 +5984,7 @@ function renderCreateJobSection() {
 }
 
 function renderJobCreationProgress(step) {
-  const steps = ["Paste JD", "Review details", "Assign & publish"];
+  const steps = ["Paste JD", "Review details", "Save for approval"];
   return `
     <ol class="job-create-progress" aria-label="Job creation progress">
       ${steps.map((label, index) => {
@@ -5854,15 +6040,16 @@ function getJobExtractionReview(draft) {
 }
 
 function renderJobAssignmentStep(draft, { canCreateClient, canSetOrganizationVisibility }) {
-  const assignableRecruiters = getAssignableRecruitersForJob();
+  const shared = isSharedRequirement(draft);
+  const assignableRecruiters = shared ? [] : getAssignableRecruitersForJob();
   const assignedRecruiterId = getDraftAssignedRecruiterId(draft);
   const readiness = getJobPublishReadiness(draft, assignedRecruiterId);
 
   return `
     <section class="panel jobs-assignment-panel">
       <p class="jobs-eyebrow">Step 3 · Route &amp; publish</p>
-      <h3 class="jobs-block-title">Assign the hiring work</h3>
-      <p class="panel-subtitle">Choose who owns the search and who can access this job. This can be changed later with a full audit trail.</p>
+      <h3 class="jobs-block-title">${shared ? "Review and save the requirement" : "Review job ownership"}</h3>
+      <p class="panel-subtitle">${shared ? "Management approval activates the requirement for all active recruiters." : "Choose the recruiter and visibility for this legacy job."}</p>
       <div class="job-form-grid">
         <div class="dialog-field">
           <div class="jobs-inline-head">
@@ -5874,6 +6061,7 @@ function renderJobAssignmentStep(draft, { canCreateClient, canSetOrganizationVis
             ${state.clients.map((client) => `<option value="${escapeHtml(client.id)}" ${draft.clientId === client.id ? "selected" : ""}>${escapeHtml(client.name)}</option>`).join("")}
           </select>
         </div>
+        ${shared ? '<p class="panel-subtitle">Access after approval · Recruitment team</p>' : `
         <label class="dialog-field">
           <span>Assigned recruiter *</span>
           <select data-action="job-assigned-recruiter">
@@ -5892,6 +6080,7 @@ function renderJobAssignmentStep(draft, { canCreateClient, canSetOrganizationVis
             <small>Direct team includes recruiters who report to the manager who created this job.</small>
           ` : `<input value="My direct recruiting team" disabled /><small>Only TA Managers can share jobs with the whole organisation.</small>`}
         </label>
+        `}
       </div>
     </section>
     ${renderJobPublishReadiness(readiness)}
@@ -5918,7 +6107,7 @@ function getJobPublishReadiness(draft, assignedRecruiterId = getDraftAssignedRec
   const missing = [];
   if (!String(draft?.title || "").trim()) missing.push("Job title");
   if (!String(draft?.clientId || "").trim()) missing.push("Client");
-  if (!String(assignedRecruiterId || "").trim()) missing.push("Recruiter owner");
+  if (!isSharedRequirement(draft) && !String(assignedRecruiterId || "").trim()) missing.push("Recruiter owner");
   if (!(draft?.requiredSkills || []).length) missing.push("At least one required skill");
   if (!String(draft?.primaryTimeZone || "").trim()) missing.push("Primary time zone");
   if (normalizeWorkModeLabel(draft?.workMode) !== "Remote" && !(draft?.locations || []).length) missing.push("At least one location");
@@ -5940,14 +6129,14 @@ function renderJobPublishReadiness(readiness) {
 }
 
 function renderJobCreateFooter(step, draft) {
-  const readiness = getJobPublishReadiness(draft);
   if (step === 1) {
     return `<section class="jobs-footer-actions"><button class="tool-btn" type="button" data-action="cancel-job-edit">Cancel</button><div class="jobs-footer-right"><button class="tool-btn" type="button" data-action="job-create-manual">Continue manually</button><button class="tool-btn jobs-publish-btn" type="button" data-action="job-create-next" data-step="1">Review extracted details</button></div></section>`;
   }
   if (step === 2) {
-    return `<section class="jobs-footer-actions"><button class="tool-btn" type="button" data-action="job-create-back">Back</button><div class="jobs-footer-right"><button class="tool-btn jobs-publish-btn" type="button" data-action="job-create-next" data-step="2">Continue to assignment</button></div></section>`;
+    return `<section class="jobs-footer-actions"><button class="tool-btn" type="button" data-action="job-create-back">Back</button><div class="jobs-footer-right"><button class="tool-btn jobs-publish-btn" type="button" data-action="job-create-next" data-step="2">Review requirement</button></div></section>`;
   }
-  return `<section class="jobs-footer-actions"><button class="tool-btn" type="button" data-action="job-create-back">Back</button><div class="jobs-footer-right">${draft.id ? "" : `<button class="tool-btn" type="button" data-action="save-job-draft" ${ui.jobs.isSaving ? "disabled" : ""}>${ui.jobs.isSaving ? "Saving…" : "Save as Draft"}</button>`}<button class="tool-btn jobs-publish-btn" type="button" data-action="create-job-publish" ${ui.jobs.isSaving || !readiness.ready ? "disabled" : ""}>${ui.jobs.isSaving ? "Saving…" : draft.id ? "Save Changes" : "Create & Publish"}</button></div></section>`;
+  return `<section class="jobs-footer-actions"><button class="tool-btn" type="button" data-action="job-create-back">Back</button>
+    <button class="tool-btn jobs-publish-btn" type="button" data-action="save-job-draft" ${ui.jobs.isSaving ? "disabled" : ""}>${ui.jobs.isSaving ? "Saving…" : draft.id ? "Save changes" : "Save for management review"}</button></section>`;
 }
 
 function renderAiMatchSection() {
@@ -7518,9 +7707,22 @@ function isAnalyticsDateInPeriod(value, bounds) {
   return Boolean(date && date >= bounds.startDate && date <= bounds.endDate);
 }
 
+function getPerformanceRequirementSubmissions() {
+  return (state.requirementSubmissions || []).map(submission => {
+    const owner = findById(state.users, submission.submittedByUserId);
+    const job = findById(state.jobs, submission.jobId);
+    const candidate = submission.candidateId ? findById(state.candidates, submission.candidateId) : null;
+    return {
+      ...submission, owner, job, candidate, recruiter: owner?.name || submission.submittedByName,
+      team: owner?.team || "Unassigned", clientId: String(job?.clientId || ""),
+      stage: candidate ? getPipelineBoardStage(candidate) : "Submitted"
+    };
+  });
+}
+
 function getRecruitingCandidateEvents(candidate, interviews, placement, bounds, filters = {}) {
   const history = Array.isArray(candidate?.parsedData?.stageHistory) ? candidate.parsedData.stageHistory : [];
-  const reached = (stage) => history.some((event) => event?.newStage === stage && (!filters.jobId || filters.jobId === "all" || String(event.jobId || "") === filters.jobId) && (!filters.clientId || filters.clientId === "all" || String(event.clientId || "") === filters.clientId) && isAnalyticsDateInPeriod(event.movementDate || event.timestamp, bounds));
+  const reached = (stage) => history.some((event) => event?.newStage === stage && (stage !== "Submitted" || !filters.sharedJobIds?.has(String(event.jobId || candidate.jobId || ""))) && (!filters.jobId || filters.jobId === "all" || String(event.jobId || "") === filters.jobId) && (!filters.clientId || filters.clientId === "all" || String(event.clientId || "") === filters.clientId) && isAnalyticsDateInPeriod(event.movementDate || event.timestamp, bounds));
   const placements = Array.isArray(placement) ? placement : placement ? [placement] : [];
   const starts = placements.map((item) => getPlacementRecognitionDate(item)).filter(Boolean);
   const joined = starts.length ? starts.some((start) => isAnalyticsDateInPeriod(start, bounds)) : reached("Onboarded");
@@ -7537,6 +7739,7 @@ function getRecruitingCandidateEvents(candidate, interviews, placement, bounds, 
 function getRecruitingAnalytics() {
   const filter = ui.performance;
   const bounds = getAnalyticsPeriodBounds(filter.period);
+  const sharedJobIds = new Set(state.jobs.filter(isSharedRequirement).map(job => String(job.id)));
   const interviews = state.interviews.filter((interview) => (filter.jobId === "all" || String(interview.jobId || "") === filter.jobId) && (filter.clientId === "all" || String(findById(state.jobs, interview.jobId)?.clientId || "") === filter.clientId));
   const accessible = state.candidates.filter((candidate) => !isCandidateDeleted(candidate) && canCurrentUserAccessCandidate(candidate));
   const candidates = accessible.map((candidate) => {
@@ -7545,34 +7748,54 @@ function getRecruitingAnalytics() {
     const matchingLinks = links.filter((link) => (filter.clientId === "all" || link.clientId === filter.clientId) && (filter.jobId === "all" || link.jobId === filter.jobId));
     const link = matchingLinks[0] || links[0];
     const owner = state.users.find((user) => [user.name, user.email].some((value) => normalizePersonKey(value) === normalizePersonKey(candidate.recruiter)));
-    return { candidate, placement: link.placement, job: link.job, links, matchesLink: matchingLinks.length > 0, owner, recruiter: String(owner?.name || candidate.recruiter || "Unassigned"), team: String(owner?.team || "Unassigned"), jobId: link.jobId, clientId: link.clientId, stage: getPipelineBoardStage(candidate), events: getRecruitingCandidateEvents(candidate, interviews, matchingLinks.map((item) => item.placement).filter(Boolean), bounds, filter) };
+    return { candidate, placement: link.placement, job: link.job, links, matchesLink: matchingLinks.length > 0, owner, recruiter: String(owner?.name || candidate.recruiter || "Unassigned"), team: String(owner?.team || "Unassigned"), jobId: link.jobId, clientId: link.clientId, stage: getPipelineBoardStage(candidate), events: getRecruitingCandidateEvents(candidate, interviews, matchingLinks.map((item) => item.placement).filter(Boolean), bounds, { ...filter, sharedJobIds }) };
   });
   const scoped = candidates.filter((row) => (filter.team === "all" || row.team === filter.team) && (filter.recruiter === "all" || row.recruiter === filter.recruiter) && row.matchesLink && (filter.stage === "all" || row.stage === filter.stage) && (!ui.search || `${row.candidate.name} ${row.recruiter} ${row.team} ${row.job?.title || ""}`.toLowerCase().includes(ui.search)));
   const grouped = new Map();
+  const groupFor = (row) => {
+    const key = row.owner?.id || row.submittedByUserId || row.recruiter;
+    const existing = grouped.get(key);
+    if (existing) return existing;
+    const item = { name: row.recruiter, team: row.team, monthlyTarget: row.owner ? normalizeMonthlyTarget(row.owner.monthlyTarget, row.owner.role) : 0, candidates: 0, qualified: 0, submitted: 0, interviews: 0, offers: 0, joined: 0, cohortJoined: 0, active: 0, revenue: 0, cost: 0, members: [], submissions: [] };
+    grouped.set(key, item);
+    return item;
+  };
   scoped.forEach((row) => {
-    const item = grouped.get(row.recruiter) || { name: row.recruiter, team: row.team, monthlyTarget: row.owner ? normalizeMonthlyTarget(row.owner.monthlyTarget, row.owner.role) : 0, candidates: 0, qualified: 0, submitted: 0, interviews: 0, offers: 0, joined: 0, cohortJoined: 0, active: 0, revenue: 0, cost: 0, members: [] };
+    const item = groupFor(row);
     const e = row.events;
     item.candidates += Number(e.added); item.qualified += Number(e.qualified); item.submitted += Number(e.submitted); item.interviews += e.interviews; item.offers += Number(e.offers); item.joined += Number(e.joined); item.cohortJoined += Number(e.added && e.joined);
     item.active += Number(!PIPELINE_INACTIVE_STAGES.has(row.candidate.stage));
     item.members.push(row);
-    grouped.set(row.recruiter, item);
   });
+  const submissions = getPerformanceRequirementSubmissions();
+  for (const row of submissions) {
+    if (!isAnalyticsDateInPeriod(row.submittedAt, bounds) ||
+        (filter.jobId !== "all" && row.jobId !== filter.jobId) ||
+        (filter.clientId !== "all" && row.clientId !== filter.clientId) ||
+        (filter.team !== "all" && row.team !== filter.team) ||
+        (filter.recruiter !== "all" && row.recruiter !== filter.recruiter) ||
+        (filter.stage !== "all" && row.stage !== filter.stage) ||
+        (ui.search && !`${row.candidate?.name || ""} ${row.recruiter} ${row.team} ${row.job?.title || ""}`.toLowerCase().includes(ui.search))) continue;
+    const item = groupFor(row);
+    item.submitted += 1;
+    item.submissions.push(row);
+  }
   if (canCurrentUserAccessExecutiveFinance()) {
     const ids = new Set(scoped.map((row) => String(row.candidate.id)));
     buildFinanceLedger().filter((entry) => ids.has(entry.candidateId) && (filter.clientId === "all" || entry.clientId === filter.clientId) && (filter.jobId === "all" || entry.jobId === filter.jobId) && isFinanceEntryInPeriod(entry, filter.period)).forEach((entry) => {
       const row = scoped.find((item) => String(item.candidate.id) === entry.candidateId);
-      const item = row && grouped.get(row.recruiter);
+      const item = row && groupFor(row);
       if (item) { item.revenue += entry.revenue; item.cost += entry.cost; }
     });
   }
   const rows = [...grouped.values()].map((row) => ({ ...row, margin: row.revenue - row.cost, conversion: row.candidates ? Math.round(row.cohortJoined / row.candidates * 100) : null })).sort((a,b) => b.joined - a.joined || b.submitted - a.submitted || b.interviews - a.interviews || b.candidates - a.candidates || a.name.localeCompare(b.name));
-  return { candidates, scoped, rows, bounds, periodLabel: getFinancePeriodLabel(filter.period) };
+  return { candidates, scoped, submissions, rows, bounds, periodLabel: getFinancePeriodLabel(filter.period) };
 }
 
 function renderRecruitingAnalyticsFilters(data) {
   const filter = ui.performance;
   const options = (items, selected) => [...new Set(items.filter(Boolean))].sort((a,b) => String(a).localeCompare(String(b))).map((item) => `<option value="${escapeHtml(item)}" ${String(item) === String(selected) ? "selected" : ""}>${escapeHtml(item)}</option>`).join("");
-  const links = data.candidates.flatMap((row) => row.links);
+  const links = [...data.candidates.flatMap((row) => row.links), ...data.submissions];
   const jobs = [...new Map(links.filter((link) => link.jobId).map((link) => [link.jobId, link.job?.title || link.jobId])).entries()];
   const clients = [...new Map(links.filter((link) => link.clientId).map((link) => [link.clientId, findById(state.clients, link.clientId)?.name || link.clientId])).entries()];
   const current = getFinancePeriod(getFinanceTodayISO());
@@ -7582,7 +7805,7 @@ function renderRecruitingAnalyticsFilters(data) {
   const historicalPeriods = `<optgroup label="Financial year · Apr–Mar">${financialYears.map((year) => `<option value="fy:${year}" ${filter.period === `fy:${year}` ? "selected" : ""}>FY ${year}–${String(year + 1).slice(-2)}</option>`).join("")}</optgroup><optgroup label="Financial quarter">${quarters.map((period) => `<option value="${period.quarterKey}" ${filter.period === period.quarterKey ? "selected" : ""}>${escapeHtml(period.quarterLabel)}</option>`).join("")}</optgroup><optgroup label="Month">${months.map((month) => `<option value="fm:${month}" ${filter.period === `fm:${month}` ? "selected" : ""}>${escapeHtml(getFinanceMonthLabel(month))}</option>`).join("")}</optgroup>`;
   const idOptions = (items, selected) => items.sort((a,b) => a[1].localeCompare(b[1])).map(([id, label]) => `<option value="${escapeHtml(id)}" ${id === selected ? "selected" : ""}>${escapeHtml(label)}</option>`).join("");
   const chips = [data.periodLabel, filter.team === "all" ? "All teams" : filter.team, filter.recruiter === "all" ? "All recruiters" : filter.recruiter, filter.clientId === "all" ? "All clients" : clients.find(([id]) => id === filter.clientId)?.[1] || "Selected client", filter.jobId === "all" ? "All jobs" : jobs.find(([id]) => id === filter.jobId)?.[1] || "Selected job", filter.stage === "all" ? "All current stages" : filter.stage, ui.search ? `Search: ${ui.search}` : ""].filter(Boolean);
-  return `<section class="panel finance-filter-panel"><div class="section-heading-row"><div><p class="panel-kicker">Recruiting analytics</p><h2 class="panel-title">Filters &amp; scope</h2><p class="panel-subtitle">Client and job select candidates by linked placements or jobs; stage and recruiter use current values. Historical stage events may not identify their job.</p></div><button class="tool-btn" type="button" data-action="clear-performance-filters">Reset filters</button></div><div class="finance-filters"><label><span>Period</span><select data-performance-filter="period"><option value="current-month" ${filter.period === "current-month" ? "selected" : ""}>Current month</option><option value="previous-month" ${filter.period === "previous-month" ? "selected" : ""}>Previous month</option><option value="current-quarter" ${filter.period === "current-quarter" ? "selected" : ""}>Current quarter</option><option value="previous-quarter" ${filter.period === "previous-quarter" ? "selected" : ""}>Previous quarter</option><option value="fytd" ${filter.period === "fytd" ? "selected" : ""}>FY to date</option><option value="all" ${filter.period === "all" ? "selected" : ""}>All time</option>${historicalPeriods}</select></label><label><span>Team</span><select data-performance-filter="team"><option value="all">All teams</option>${options(data.candidates.map((row) => row.team), filter.team)}</select></label><label><span>Recruiter</span><select data-performance-filter="recruiter"><option value="all">All recruiters</option>${options(data.candidates.map((row) => row.recruiter), filter.recruiter)}</select></label><label><span>Client</span><select data-performance-filter="clientId"><option value="all">All clients</option>${idOptions(clients, filter.clientId)}</select></label><label><span>Job</span><select data-performance-filter="jobId"><option value="all">All jobs</option>${idOptions(jobs, filter.jobId)}</select></label><label><span>Current stage</span><select data-performance-filter="stage"><option value="all">All stages</option>${options(data.candidates.map((row) => row.stage), filter.stage)}</select></label></div><div class="analytics-filter-chips" aria-label="Selected recruiting filters">${chips.map((chip) => `<span>${escapeHtml(chip)}</span>`).join("")}</div></section>`;
+  return `<section class="panel finance-filter-panel"><div class="section-heading-row"><div><p class="panel-kicker">Recruiting analytics</p><h2 class="panel-title">Filters &amp; scope</h2><p class="panel-subtitle">Client and job select candidates by linked placements or jobs; stage and recruiter use current values. Historical stage events may not identify their job.</p></div><button class="tool-btn" type="button" data-action="clear-performance-filters">Reset filters</button></div><div class="finance-filters"><label><span>Period</span><select data-performance-filter="period"><option value="current-month" ${filter.period === "current-month" ? "selected" : ""}>Current month</option><option value="previous-month" ${filter.period === "previous-month" ? "selected" : ""}>Previous month</option><option value="current-quarter" ${filter.period === "current-quarter" ? "selected" : ""}>Current quarter</option><option value="previous-quarter" ${filter.period === "previous-quarter" ? "selected" : ""}>Previous quarter</option><option value="fytd" ${filter.period === "fytd" ? "selected" : ""}>FY to date</option><option value="all" ${filter.period === "all" ? "selected" : ""}>All time</option>${historicalPeriods}</select></label><label><span>Team</span><select data-performance-filter="team"><option value="all">All teams</option>${options([...data.candidates, ...data.submissions].map((row) => row.team), filter.team)}</select></label><label><span>Recruiter</span><select data-performance-filter="recruiter"><option value="all">All recruiters</option>${options([...data.candidates, ...data.submissions].map((row) => row.recruiter), filter.recruiter)}</select></label><label><span>Client</span><select data-performance-filter="clientId"><option value="all">All clients</option>${idOptions(clients, filter.clientId)}</select></label><label><span>Job</span><select data-performance-filter="jobId"><option value="all">All jobs</option>${idOptions(jobs, filter.jobId)}</select></label><label><span>Current stage</span><select data-performance-filter="stage"><option value="all">All stages</option>${options([...data.candidates, ...data.submissions].map((row) => row.stage), filter.stage)}</select></label></div><div class="analytics-filter-chips" aria-label="Selected recruiting filters">${chips.map((chip) => `<span>${escapeHtml(chip)}</span>`).join("")}</div></section>`;
 }
 
 function renderRecruitingAnalyticsSection(mode) {
@@ -7592,24 +7815,25 @@ function renderRecruitingAnalyticsSection(mode) {
   const cohortConversion = sum("candidates") ? `${Math.round(sum("cohortJoined") / sum("candidates") * 100)}%` : "No cohort data";
   const title = mode === "team" ? "Team performance" : mode === "leaderboard" ? "Recruiter leaderboard" : "Recruiter performance";
   const teams = new Map();
-  data.rows.forEach((row) => { const team = teams.get(row.team) || { name: row.team, candidates: 0, submitted: 0, interviews: 0, offers: 0, joined: 0, cohortJoined: 0, revenue: 0, cost: 0, members: [] }; ["candidates", "submitted", "interviews", "offers", "joined", "cohortJoined", "revenue", "cost"].forEach((key) => { team[key] += row[key]; }); team.members.push(...row.members); teams.set(row.team, team); });
+  data.rows.forEach((row) => { const team = teams.get(row.team) || { name: row.team, candidates: 0, submitted: 0, interviews: 0, offers: 0, joined: 0, cohortJoined: 0, revenue: 0, cost: 0, members: [], submissions: [] }; ["candidates", "submitted", "interviews", "offers", "joined", "cohortJoined", "revenue", "cost"].forEach((key) => { team[key] += row[key]; }); team.members.push(...row.members); team.submissions.push(...row.submissions); teams.set(row.team, team); });
   const displayRows = mode === "team" ? [...teams.values()].map((team) => ({ ...team, team: team.name, margin: team.revenue - team.cost, conversion: team.candidates ? Math.round(team.cohortJoined / team.candidates * 100) : null })).sort((a,b) => b.joined - a.joined || b.submitted - a.submitted || b.interviews - a.interviews || b.candidates - a.candidates || a.name.localeCompare(b.name)) : data.rows;
   const isOneMonth = getFinanceMonthKey(data.bounds.startDate) === getFinanceMonthKey(data.bounds.endDate);
   const targetColumns = mode !== "team";
   const breakdown = displayRows.map((row) => {
     const detail = row.members.filter((member) => member.events.added || member.events.submitted || member.events.interviews || member.events.offers || member.events.joined).map((member) => `<li>${escapeHtml(member.candidate.name)} · ${[member.events.added && "added", member.events.submitted && "submitted", member.events.interviews && `${member.events.interviews} interview(s)`, member.events.offers && "offer", member.events.joined && "joined"].filter(Boolean).join(" · ")}</li>`).join("");
+    const submissions = row.submissions.map(submission => `<li>${escapeHtml(submission.candidate?.name || "Candidate outside your scope")} · submitted to ${escapeHtml(submission.job?.title || "shared requirement")}${mode === "team" ? " by " + escapeHtml(submission.recruiter) : ""}</li>`).join("");
     const target = row.monthlyTarget ? `${row.monthlyTarget}${isOneMonth ? ` · ${formatPercent(row.candidates / row.monthlyTarget * 100)}` : " · monthly reference"}` : "Not set";
-    return `<tr><td><details><summary>${escapeHtml(row.name)}</summary><ul>${detail || "<li>No dated activity in this period.</li>"}</ul></details>${mode !== "team" ? `<span class="muted-cell">${escapeHtml(row.team)}</span>` : ""}</td><td>${row.candidates}</td><td>${row.submitted}</td><td>${row.interviews}</td><td>${row.offers}</td><td>${row.joined}</td><td>${row.conversion == null ? "No cohort data" : formatPercent(row.conversion)}</td>${targetColumns ? `<td>${escapeHtml(target)}</td>` : ""}${canViewFinance ? `<td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.margin)}</td>` : ""}</tr>`;
+    return `<tr><td><details><summary>${escapeHtml(row.name)}</summary><ul>${detail || submissions ? detail + submissions : "<li>No dated activity in this period.</li>"}</ul></details>${mode !== "team" ? `<span class="muted-cell">${escapeHtml(row.team)}</span>` : ""}</td><td>${row.candidates}</td><td>${row.submitted}</td><td>${row.interviews}</td><td>${row.offers}</td><td>${row.joined}</td><td>${row.conversion == null ? "No cohort data" : formatPercent(row.conversion)}</td>${targetColumns ? `<td>${escapeHtml(target)}</td>` : ""}${canViewFinance ? `<td>${formatCurrency(row.revenue)}</td><td>${formatCurrency(row.margin)}</td>` : ""}</tr>`;
   }).join("");
   return `
     ${renderRecruitingAnalyticsFilters(data)}
     <section class="panel">
-      <div class="section-heading-row"><div><h2 class="panel-title">${title}</h2><p class="panel-subtitle">${escapeHtml(data.periodLabel)} · ranked by joins, then submissions, interviews and candidates added. Attribution uses the candidate’s current recruiter.</p></div></div>
+      <div class="section-heading-row"><div><h2 class="panel-title">${title}</h2><p class="panel-subtitle">${escapeHtml(data.periodLabel)} · ranked by joins, then submissions, interviews and candidates added. Shared submissions credit the recruiter who recorded them. Other candidate activity uses the current recruiter.</p></div></div>
       <div class="metrics-grid">${metricCard("Candidates added", sum("candidates"))}${metricCard("Candidates submitted", sum("submitted"))}${metricCard("Interview rounds scheduled", sum("interviews"))}${metricCard("Candidates offered", sum("offers"))}${metricCard("Candidates joined", sum("joined"))}${metricCard("Same-period cohort conversion", cohortConversion)}${canViewFinance ? metricCard("Recognised revenue", formatCurrency(sum("revenue"))) : ""}</div>
-      <p class="panel-subtitle">Conversion = candidates added and joined within the selected period ÷ candidates added in that period. Submissions and offers use recorded stage changes; interviews use scheduled dates; joins use saved placement dates or a recorded onboarding event when no placement date exists. When a job or client filter is selected, events without that recorded association are excluded. Missing historical events are not inferred. Monthly targets use the current saved target, not a historical snapshot.</p>
+      <p class="panel-subtitle">Conversion = candidates added and joined within the selected period ÷ candidates added in that period. Legacy submissions and offers use recorded stage changes; interviews use scheduled dates; joins use saved placement dates or a recorded onboarding event when no placement date exists. When a job or client filter is selected, events without that recorded association are excluded. Missing historical events are not inferred. Monthly targets use the current saved target, not a historical snapshot.</p>
     </section>
     <section class="panel"><h2 class="panel-title">${mode === "team" ? "Team breakdown" : "Recruiter breakdown"}</h2>
-      <div class="graph-grid">${horizontalChart("Joins", "Candidates joined in the selected period", displayRows.map((row) => ({ label: row.name, value: row.joined, meta: `${row.submitted} submitted` })))}${horizontalChart("Submissions", "Candidates with a recorded submission stage change", displayRows.map((row) => ({ label: row.name, value: row.submitted, meta: `${row.interviews} interview rounds` })))}</div>
+      <div class="graph-grid">${horizontalChart("Joins", "Candidates joined in the selected period", displayRows.map((row) => ({ label: row.name, value: row.joined, meta: `${row.submitted} submitted` })))}${horizontalChart("Submissions", "Submission records and legacy submission stage changes", displayRows.map((row) => ({ label: row.name, value: row.submitted, meta: `${row.interviews} interview rounds` })))}</div>
       <div class="table-wrap"><table><thead><tr><th>${mode === "team" ? "Team" : "Recruiter"}</th><th>Added</th><th>Submitted</th><th>Interviews</th><th>Offers</th><th>Joined</th><th>Cohort conversion</th>${targetColumns ? "<th>Monthly target</th>" : ""}${canViewFinance ? "<th>Recognised revenue</th><th>Margin</th>" : ""}</tr></thead><tbody>${breakdown || `<tr><td colspan="${7 + Number(targetColumns) + (canViewFinance ? 2 : 0)}" class="empty">No recruiting activity matches these filters.</td></tr>`}</tbody></table></div>
     </section>
     ${mode === "team" ? `<section class="panel"><h2 class="panel-title">Access Categories</h2><div class="table-wrap"><table><thead><tr><th>Category</th><th>Users</th><th>Allowed Scope</th><th>Key Controls</th></tr></thead><tbody>${getAccessControlRows().map((row) => `<tr><td>${statusBadge(row.role)}</td><td>${row.count}</td><td>${escapeHtml(row.scope)}</td><td>${escapeHtml(row.controls)}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
@@ -7887,6 +8111,7 @@ function getRecruiterPerformanceRows(options = {}) {
   const inPerformancePeriod = (value) => currentMonthOnly ? isCurrentMonth(value) : inSelectedPeriod(value);
   const activeCandidates = state.candidates.filter((item) => !isCandidateDeleted(item) && inPerformancePeriod(item.createdAt));
   const periodInterviews = state.interviews.filter((item) => inPerformancePeriod(item.scheduledAt));
+  const periodSubmissions = getPerformanceRequirementSubmissions().filter(row => inPerformancePeriod(row.submittedAt));
   const periodPlacements = state.placements.filter((item) => isPlacementLinkedToActiveCandidate(item) && inPerformancePeriod(getPlacementRecognitionDate(item)));
   const periodFinanceEntries = buildFinanceLedger().filter((entry) =>
     currentMonthOnly ? entry.monthKey === getFinanceCurrentMonthKey() : isFinanceEntryInPeriod(entry, ui.revenue.period)
@@ -7920,6 +8145,7 @@ function getRecruiterPerformanceRows(options = {}) {
   activeCandidates.forEach((candidate) => addParticipant(candidate.recruiter));
   periodPlacements.forEach((placement) => addParticipant(placement.recruiter));
   periodFinanceEntries.forEach((entry) => addParticipant(entry.recruiter));
+  periodSubmissions.forEach(row => addParticipant(row.recruiter, row.owner));
 
   return Array.from(participants.values())
     .map((participant) => {
@@ -7934,7 +8160,13 @@ function getRecruiterPerformanceRows(options = {}) {
         ...placements.map((placement) => placement.candidateId).filter(Boolean)
       ]);
       const qualified = candidates.filter((candidate) => candidateHasReachedStage(candidate, "Qualified")).length;
-      const submitted = candidates.filter((candidate) => candidateHasReachedStage(candidate, "Submitted")).length;
+      const legacySubmissions = candidates.filter(candidate => {
+        const submissions = getCandidateStageHistory(candidate).filter(event => event.newStage === "Submitted");
+        if (submissions.length) return submissions.some(event => !isSharedRequirement(findById(state.jobs, event.jobId || candidate.jobId)));
+        return !isSharedRequirement(findById(state.jobs, candidate.jobId)) && candidateHasReachedStage(candidate, "Submitted");
+      }).length;
+      const submitted = legacySubmissions + periodSubmissions.filter(row =>
+        user.id ? row.submittedByUserId === user.id : !row.owner && row.recruiter === name).length;
       const offers = candidates.filter((candidate) => ["Offer", "Onboarded"].includes(candidate.stage)).length;
       const joined = joinedCandidateIds.size;
       const dropped = candidates.filter((candidate) => candidate.stage === "Dropped").length;
@@ -10988,8 +11220,16 @@ function renderCandidateSidePanel() {
   const resumeVersions = getCandidateResumeVersions(preview);
   const importSource = getCandidateImportSource(preview);
   const stageHistory = getCandidateStageHistory(preview);
-  const timeline = getCandidateTimeline(preview);
-  const submissions = getCandidateSubmissions(preview);
+  const recordedSubmissions = (state.requirementSubmissions || []).filter(row => row.candidateId === selectedCandidate.id);
+  const timeline = [
+    ...getCandidateTimeline(preview),
+    ...recordedSubmissions.map(row => ({
+      eventType: "Submitted to " + (findById(state.jobs, row.jobId)?.title || "shared requirement"),
+      user: row.submittedByName, timestamp: row.submittedAt
+    }))
+  ].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  const submissionCount = recordedSubmissions.length + getCandidateSubmissions(preview)
+    .filter(row => !isSharedRequirement(findById(state.jobs, row.jobId))).length;
   const collaborationNotes = getCandidateCollaborationNotes(preview);
   const canWrite = canCurrentUserWriteRecords();
   const assignedJob = findById(state.jobs, preview.jobId || selectedCandidate.jobId);
@@ -11194,7 +11434,7 @@ function renderCandidateSidePanel() {
             <h4>Master Timeline</h4>
             <p>${timeline.length ? `${timeline.length} event${timeline.length === 1 ? "" : "s"} tracked` : "No timeline events yet"}</p>
           </div>
-          <span>${submissions.length} submission${submissions.length === 1 ? "" : "s"}</span>
+          <span>${submissionCount} submission${submissionCount === 1 ? "" : "s"}</span>
         </div>
         <div class="candidate-timeline-list">
           ${
@@ -11939,6 +12179,13 @@ async function moveCandidateStage(candidateId, nextStage, movement = {}) {
     return;
   }
 
+  const requirement = findById(state.jobs, movement.jobId || existing.jobId);
+  if (stage === "Submitted" && isSharedRequirement(requirement)) {
+    closeRecordDialog();
+    openRequirementSubmission(requirement.id, existing.id);
+    return;
+  }
+
   const oldStage = existing.stage;
   let updated = {
     ...existing,
@@ -12093,6 +12340,16 @@ async function submitStageMovementDialog(data) {
     return;
   }
 
+  const sharedJob = findById(state.jobs, movement.jobId || findCandidateByIdAnywhere(candidateId)?.jobId);
+  if (nextStage === "Submitted" && isSharedRequirement(sharedJob)) {
+    if (!isSharedRequirementOpen(sharedJob)) {
+      alert("This requirement is not accepting submissions.");
+      return;
+    }
+    closeRecordDialog();
+    openRequirementSubmission(sharedJob.id, candidateId);
+    return;
+  }
   await moveCandidateStage(candidateId, nextStage, movement);
   el.recordForm?.reset();
   closeRecordDialog();
@@ -12773,7 +13030,7 @@ function createJobDraft(initial = {}) {
     workingHours: String(source.workingHours || ""),
     minTimeZoneOverlap: source.minTimeZoneOverlap == null ? "" : String(source.minTimeZoneOverlap),
     priority: String(source.priority || "NORMAL").toUpperCase(),
-    visibilityScope: String(source.visibilityScope || "DIRECT_TEAM").toUpperCase() === "ORGANIZATION" ? "ORGANIZATION" : "DIRECT_TEAM",
+    visibilityScope: source.id ? String(source.visibilityScope || "DIRECT_TEAM") : "RECRUITMENT_TEAM",
     assignedRecruiterId: String(source.assignedRecruiterId || ""),
     jobType,
     openings: source.openings == null || source.openings === "" ? "1" : String(source.openings),
@@ -13064,7 +13321,7 @@ async function submitJobDraft(targetStatus) {
     workingHours: String(draft.workingHours || ""),
     minTimeZoneOverlap: draft.minTimeZoneOverlap === "" ? null : Number(draft.minTimeZoneOverlap),
     priority: String(draft.priority || "NORMAL"),
-    visibilityScope: draft.visibilityScope === "ORGANIZATION" ? "ORGANIZATION" : "DIRECT_TEAM",
+    visibilityScope: draft.visibilityScope,
     assignedRecruiterId
   };
 
@@ -13095,6 +13352,8 @@ async function submitJobDraft(targetStatus) {
 async function jobsApiRequest(path, options = {}) {
   const response = await fetch(buildApiUrl(path), {
     method: options.method || "GET",
+    signal: options.signal,
+    cache: "no-store",
     headers: getAuthHeaders({
       Accept: "application/json",
       ...(options.body ? { "Content-Type": "application/json" } : {})
@@ -13138,6 +13397,11 @@ async function loadJobInsights() {
 async function changeJobStatusViaApi(jobId, status) {
   const job = findById(state.jobs, jobId);
   if (!job || normalizeJobStatus(job.status) === normalizeJobStatus(status)) return;
+  if (isSharedRequirement(job) && normalizeJobStatus(job.status) === "DRAFT" && normalizeJobStatus(status) === "ACTIVE") {
+    const client = findById(state.clients, job.clientId)?.name || "No client selected";
+    const summary = [job.title, client, (job.requiredSkills || []).join(", "), formatJobCommercials(job), job.jdText || job.description].filter(Boolean).join("\n");
+    if (!window.confirm("Approve this requirement for all active recruiters?\n\n" + summary)) return;
+  }
   const needsReason = ["PAUSED", "ON_HOLD", "CLOSED", "CANCELLED", "ARCHIVED"].includes(normalizeJobStatus(status));
   const reason = needsReason ? prompt(`Reason for changing this job to ${displayJobStatus(status)}:`) : "";
   if (needsReason && (!reason || !reason.trim())) {
@@ -13145,7 +13409,7 @@ async function changeJobStatusViaApi(jobId, status) {
     return;
   }
   try {
-    const payload = await jobsApiRequest(API_ROUTES.jobStatus(jobId), { method: "POST", body: { status, reason } });
+    const payload = await jobsApiRequest(API_ROUTES.jobStatus(jobId), { method: "POST", body: { status, reason, reviewedRevision: job.updatedAt } });
     replaceJobInState(payload.data.job);
     invalidateJobInsights();
     saveState(state);
@@ -14639,6 +14903,11 @@ async function onSubmitRecord(event) {
     return;
   }
 
+  if (entity === "requirement-submission") {
+    await submitRequirementDialog(data);
+    return;
+  }
+
   if (entity === "stage-movement") {
     await submitStageMovementDialog(data);
     return;
@@ -15177,6 +15446,9 @@ async function validateStoredSession() {
 }
 
 async function logoutCurrentUser() {
+  requirementStreamAbort?.abort();
+  requirementStreamSession = "";
+  requirementSnapshotVersion++;
   const token = auth.token;
   ui.agents = null;
   ui.mockSearch = null;
@@ -15294,6 +15566,7 @@ async function hydrateStateFromBackend(options = {}) {
   if (ui.isHydratingFromBackend) return;
 
   const background = Boolean(options.background);
+  const startingRequirementVersion = requirementSnapshotVersion;
 
   try {
     ui.isHydratingFromBackend = true;
@@ -15316,12 +15589,15 @@ async function hydrateStateFromBackend(options = {}) {
     ui.driveDiscoveryEnabled = payload.features?.driveDiscovery === true;
     if (!ui.driveBackup) ui.missingCVs = null;
     if (!ui.driveDiscoveryEnabled) ui.drivePreview = { loading: false, folders: null, error: "" };
-    state = normalizeState(payload.data);
+    const live = startingRequirementVersion !== requirementSnapshotVersion
+      ? { jobs: state.jobs, clients: state.clients, requirementSubmissions: state.requirementSubmissions } : {};
+    state = { ...normalizeState(payload.data), ...live };
     ensureAuthenticatedUserInState();
     saveState(state);
     ui.bootstrapError = "";
     render({ preserveScroll: background });
     ui.bootstrapLoaded = true;
+    startRequirementStream();
     if (loadMockQueue) void runMockIngestion("refresh");
   } catch (error) {
     if (!background || !ui.bootstrapLoaded) {
@@ -15387,6 +15663,7 @@ async function syncStateToBackend(options = {}) {
   }
 
   ui.backendSyncInFlight = true;
+  const startingRequirementVersion = requirementSnapshotVersion;
   try {
     const response = await fetch(buildApiUrl(API_ROUTES.bootstrapSync), {
       method: "POST",
@@ -15403,7 +15680,9 @@ async function syncStateToBackend(options = {}) {
     }
 
     if (payload?.success && payload?.data && typeof payload.data === "object") {
-      state = normalizeState(payload.data);
+      const live = startingRequirementVersion !== requirementSnapshotVersion
+        ? { jobs: state.jobs, clients: state.clients, requirementSubmissions: state.requirementSubmissions } : {};
+      state = { ...normalizeState(payload.data), ...live };
       ensureAuthenticatedUserInState();
       saveState(state);
       render({ preserveScroll: true });
@@ -15442,6 +15721,7 @@ function emptyState() {
     candidates: [],
     clients: [],
     jobs: [],
+    requirementSubmissions: [],
     interviews: [],
     placements: [],
     activities: []
@@ -15492,6 +15772,7 @@ function normalizeState(value) {
     candidates: normalizeCandidates(source.candidates),
     clients: normalizeClients(source.clients),
     jobs,
+    requirementSubmissions: Array.isArray(source.requirementSubmissions) ? source.requirementSubmissions : [],
     interviews: normalizeInterviews(source.interviews),
     placements,
     activities: normalizeActivities(source.activities)
@@ -15690,6 +15971,8 @@ function normalizeJobs(items) {
         minTimeZoneOverlap: item.minTimeZoneOverlap == null || item.minTimeZoneOverlap === "" ? "" : Number(item.minTimeZoneOverlap),
         jobType: normalizeJobType(item.jobType),
         status: normalizeJobStatus(item.status),
+        visibilityScope: String(item.visibilityScope || "DIRECT_TEAM"),
+        approvedAt: String(item.approvedAt || ""),
         statusReason: String(item.statusReason || ""),
         priority: String(item.priority || "NORMAL").toUpperCase(),
         ownerUserId: String(item.ownerUserId || ""),

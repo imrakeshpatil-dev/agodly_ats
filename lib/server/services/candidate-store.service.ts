@@ -10,6 +10,7 @@ import { normalizeEmail, uniqueStrings } from "../utils/text";
 import { CandidateInput, CandidateProfileUpdate, CandidateRecord, DuplicateGroup } from "../types/candidate";
 import { matchCandidateIdentity, summarizeCandidateIdentityMatches } from "../utils/candidate-duplicates";
 import { normalizeResumeExtraction } from "../utils/resume-normalizer";
+import { prisma } from "./prisma.service";
 import { runtimeStateService } from "./runtime-state.service";
 import { authorizationService, type AuthorizationContext } from "./authorization.service";
 
@@ -496,21 +497,24 @@ class CandidateStoreService {
   }
 
   async permanentlyDeleteCandidate(candidateId: string): Promise<CandidateRecord> {
-    await this.reloadFromStore();
-
-    const index = this.records.findIndex((item) => item.id === candidateId);
-    if (index < 0) {
-      throw new AppError("Candidate not found", 404);
-    }
-
-    const candidate = this.records[index];
-    if (candidate.status !== "DELETED") {
-      throw new AppError("Move the candidate to Deleted Candidates before permanently erasing it", 400);
-    }
-
-    this.records.splice(index, 1);
-    await this.persist();
-    return { ...candidate };
+    const result = await prisma.$transaction(async tx => {
+      // Take the write lock before reading the profile, alongside requirement submissions.
+      await tx.requirementSubmission.deleteMany({ where: { candidateId } });
+      const { data, candidates } = await this.transactionPool(tx);
+      const candidate = candidates.find(item => item.id === candidateId);
+      if (!candidate) throw new AppError("Candidate not found", 404);
+      if (candidate.status !== "DELETED") {
+        throw new AppError("Move the candidate to Deleted Candidates before permanently erasing it", 400);
+      }
+      const remaining = data.candidates.filter(item => item.id !== candidateId);
+      await tx.runtimeState.update({
+        where: { key: this.stateKey },
+        data: { value: { ...data, candidates: remaining } as unknown as Prisma.InputJsonValue }
+      });
+      return { candidate, remaining };
+    });
+    this.records = result.remaining;
+    return result.candidate;
   }
 
   private async ensureLoaded(): Promise<void> {

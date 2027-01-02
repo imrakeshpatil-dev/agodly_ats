@@ -1,3 +1,4 @@
+import { appStateStoreService } from "../services/app-state-store.service";
 import type { Request, Response } from "express";
 
 import { AppError } from "../middleware/error.middleware";
@@ -10,7 +11,8 @@ type AuthenticatedRequest = Request & { authUser?: AuthUser };
 export const listJobs = async (req: Request, res: Response): Promise<void> => {
   const context = await contextFor(req);
   const jobs = await jobService.listForContext(context);
-  res.status(200).json({ success: true, data: { jobs } });
+  const clients = (await appStateStoreService.getClients()).filter(client => authorizationService.canViewClient(context, client, jobs));
+  res.status(200).json({ success: true, data: { jobs, clients } });
 };
 
 export const createJob = async (req: Request, res: Response): Promise<void> => {
@@ -34,7 +36,7 @@ export const updateJob = async (req: Request, res: Response): Promise<void> => {
 export const changeJobStatus = async (req: Request, res: Response): Promise<void> => {
   const context = await contextFor(req);
   const body = bodyFor(req);
-  const job = await jobService.changeStatus(context, req.params.id, body.status, body.reason);
+  const job = await jobService.changeStatus(context, req.params.id, body.status, body.reason, body.reviewedRevision);
   res.status(200).json({ success: true, data: { job } });
 };
 
@@ -78,7 +80,7 @@ export const createInsightCandidatePool = async (req: Request, res: Response): P
 const contextFor = async (req: Request) => {
   const authUser = (req as AuthenticatedRequest).authUser;
   if (!authUser) throw new AppError("Unauthorized", 401);
-  return authorizationService.createContext(authUser);
+  return authorizationService.currentRequirementContext(authUser);
 };
 
 const bodyFor = (req: Request): Record<string, unknown> => {

@@ -15,7 +15,7 @@ export type JobStatus = (typeof JOB_STATUSES)[number];
 
 export const JOB_PRIORITIES = ["CRITICAL", "HIGH", "NORMAL", "LOW"] as const;
 export const WORK_MODES = ["ONSITE", "HYBRID", "REMOTE"] as const;
-export const JOB_VISIBILITY_SCOPES = ["DIRECT_TEAM", "ORGANIZATION"] as const;
+export const JOB_VISIBILITY_SCOPES = ["DIRECT_TEAM", "ORGANIZATION", "RECRUITMENT_TEAM"] as const;
 export type JobVisibilityScope = (typeof JOB_VISIBILITY_SCOPES)[number];
 
 type JobRecord = Record<string, unknown>;
@@ -102,6 +102,7 @@ export const normalizeJobStatus = (value: unknown): JobStatus => {
 
 export const normalizeJobVisibilityScope = (value: unknown): JobVisibilityScope => {
   const normalized = String(value || "DIRECT_TEAM").trim().toUpperCase().replace(/[\s-]+/g, "_");
+  if (normalized === "RECRUITMENT_TEAM") return "RECRUITMENT_TEAM";
   return normalized === "ORGANIZATION" || normalized === "ORGANISATION" ? "ORGANIZATION" : "DIRECT_TEAM";
 };
 

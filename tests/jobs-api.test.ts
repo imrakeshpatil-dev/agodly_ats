@@ -122,7 +122,7 @@ test("job creation guides JD extraction, review, routing, and publish readiness"
   const browser = await read("app.js");
 
   assert.match(browser, /createStep: 1/);
-  assert.match(browser, /Paste JD", "Review details", "Assign & publish/);
+  assert.match(browser, /Paste JD", "Review details", "Save for approval/);
   assert.match(browser, /renderJobExtractionReview/);
   assert.match(browser, /Extraction confidence/);
   assert.match(browser, /data-action="job-assigned-recruiter"/);
