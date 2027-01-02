@@ -6008,3 +6008,10 @@ html[data-density="compact"] .pipeline-col {
 .approval-preview p { max-height: 32vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .job-save-error, .draft-conflict > strong { color: var(--accent-warm); }
 .job-save-error { margin: 0; }
+
+/* Keep role-specific navigation and contextual controls out of other workspaces. */
+.nav-group:not(:has(.nav-btn:not(.is-hidden-by-role))),
+.bd-open .api-strip,
+.bd-open .toolbar-right > [hidden] {
+  display: none !important;
+}

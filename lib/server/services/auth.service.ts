@@ -7,7 +7,11 @@ import { appStateStoreService } from "./app-state-store.service";
 import { prisma } from "./prisma.service";
 import { AppError } from "../middleware/error.middleware";
 
-export type AuthRole = "CEO" | "Managing Director" | "Admin" | "TA Manager" | "Recruiter" | "Viewer";
+export type BDRole = "BD Executive" | "BD Manager";
+export type AuthRole = "CEO" | "Managing Director" | "Admin" | "TA Manager" | "Recruiter" | "Viewer" | BDRole;
+
+export const isBDRole = (role: string | undefined): role is BDRole =>
+  role === "BD Executive" || role === "BD Manager";
 
 export interface AuthUser {
   id: string;
@@ -61,7 +65,7 @@ class AuthService {
 
   // A signed token also needs a live grant. Each login owns a distinct row,
   // so a concurrent logout cannot overwrite a different session's revocation.
-  async getSession(token: string): Promise<AuthSession | null> {
+  async getSession(token: string, { requireActive = true } = {}): Promise<AuthSession | null> {
     const cleanToken = token.trim();
     const payload = this.decodeSignedPayload(cleanToken);
     if (!payload?.user || !payload.createdAt || !payload.jti) return null;
@@ -74,6 +78,18 @@ class AuthService {
         where: { key: SESSION_PREFIX + payload.jti }, select: { value: true }
       });
       if (grant?.value !== expiresAt) return null;
+
+      // Signed roles are a snapshot. Check the current directory even for ATS
+      // tokens, since a user may have moved into or out of BD since login.
+      if (user.id === "usr-admin") {
+        if (user.role !== "Managing Director" || user.email !== env.adminEmail.trim().toLowerCase() || !env.adminPassword) return null;
+      } else {
+        const account = await this.currentAccount(user.email, user.id);
+        if (!account || account.role !== user.role || ((requireActive || isBDRole(user.role)) && !account.active)) {
+          await this.logout(cleanToken);
+          return null;
+        }
+      }
     } catch {
       throw new AppError("Session verification unavailable. Please retry.", 503);
     }
@@ -193,15 +209,32 @@ class AuthService {
     return appStateStoreService.setUserPassword(identifier, hashPassword(newPassword));
   }
 
+  private async currentAccount(email: string, expectedId?: string) {
+    // Read the committed directory across workers. Keep large upload histories
+    // and other unrelated ATS collections out of the per-request check.
+    const [directory] = await prisma.$queryRaw<{ users: string | null }[]>`
+      SELECT json_extract(value, '$.users') AS users FROM RuntimeState WHERE key = 'app-state'`;
+    const users: Record<string, unknown>[] = !directory && !expectedId
+      ? await appStateStoreService.getUsers() // Initial sign-in can import a legacy file.
+      : JSON.parse(directory?.users ?? "[]");
+    if (!Array.isArray(users)) return null;
+    const matches = users.filter(item => String(item?.email || "").trim().toLowerCase() === email);
+    if (matches.length !== 1) return null;
+    const record = matches[0];
+    const id = String(record.id || email).trim();
+    if (!id || id === "usr-admin" || (expectedId && id !== expectedId)) return null;
+    if (users.some(item => item !== record && String(item?.id || "").trim() === id)) return null;
+    const role = normalizeAuthRole(String(record.role || ""));
+    const status = record.status ?? (isBDRole(role) ? "" : "Active");
+    return { id, role, record, active: String(status).trim().toLowerCase() === "active" };
+  }
+
   private async findPasswordUser(email: string, password: string): Promise<AuthUser | null> {
     if (!email.endsWith(COMPANY_EMAIL_DOMAIN)) return null;
 
-    const users = await appStateStoreService.getUsers();
-    const record = users.find((item) => String(item.email || "").trim().toLowerCase() === email);
-    if (!record) return null;
-
-    const status = String(record.status || "Active").trim().toLowerCase();
-    if (status !== "active") return null;
+    const account = await this.currentAccount(email);
+    if (!account?.active) return null;
+    const { id, role, record } = account;
 
     const storedHash = String(record.passwordHash || "").trim();
     if (!storedHash) return null;
@@ -223,16 +256,18 @@ class AuthService {
     }
 
     return {
-      id: String(record.id || email),
+      id,
       name: String(record.name || email.split("@")[0]),
       email,
-      role: normalizeAuthRole(String(record.role || "Recruiter"))
+      role
     };
   }
 }
 
 const normalizeAuthRole = (role: string | undefined): AuthRole => {
   const normalized = String(role || "Recruiter").trim();
+  if (/^BD\s+Executive$/i.test(normalized)) return "BD Executive";
+  if (/^BD\s+Manager$/i.test(normalized)) return "BD Manager";
   if (normalized === "CEO") return "CEO";
   if (normalized === "MD" || normalized === "Managing Director") return "Managing Director";
   if (normalized === "Admin") return "Admin";

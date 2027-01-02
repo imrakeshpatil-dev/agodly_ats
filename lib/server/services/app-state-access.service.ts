@@ -1,5 +1,5 @@
 import { AppStateStorePayload } from "../types/app-state";
-import { isFounderRole } from "./auth.service";
+import { isBDRole, isFounderRole } from "./auth.service";
 import type { AuthRole } from "./auth.service";
 
 const RECRUITING_SYNC_FIELDS: Array<keyof AppStateStorePayload> = [
@@ -9,12 +9,13 @@ const RECRUITING_SYNC_FIELDS: Array<keyof AppStateStorePayload> = [
   "activities"
 ];
 
-export const canSyncAppState = (role: AuthRole): boolean => role !== "Viewer";
+export const canSyncAppState = (role: AuthRole): boolean => role !== "Viewer" && !isBDRole(role);
 
 export const scopeAppStatePayloadForRole = (
   payload: AppStateStorePayload,
   role: AuthRole
 ): AppStateStorePayload => {
+  if (!canSyncAppState(role)) return {};
   if (isFounderRole(role)) return { ...payload };
 
   const allowedFields = role === "TA Manager"

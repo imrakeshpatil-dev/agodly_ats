@@ -46,28 +46,25 @@ export const setPassword = async (req: Request, res: Response): Promise<void> =>
   const targetUserId = String(req.body?.userId || "").trim();
   const targetEmail = String(req.body?.email || "").trim().toLowerCase();
 
-  if (targetUserId === "usr-admin" || targetEmail === String(env.adminEmail || "").trim().toLowerCase()) {
-    throw new AppError("This administrator password is managed through server environment configuration", 409);
-  }
-
   if (newPassword.length < 8) {
     throw new AppError("Password must be at least 8 characters", 400);
   }
 
   const targetsSelf =
-    (!targetUserId && !targetEmail) ||
-    (targetUserId && targetUserId === authReq.authUser.id) ||
-    (targetEmail && targetEmail === authReq.authUser.email);
+    (!targetUserId || targetUserId === authReq.authUser.id) &&
+    (!targetEmail || targetEmail === authReq.authUser.email);
 
   if (!targetsSelf && !isFounderRole(authReq.authUser.role)) {
     throw new AppError("Founder access required to reset another user's password", 403);
   }
 
-  const identifier =
-    !targetUserId && !targetEmail
-      ? { id: authReq.authUser.id, email: authReq.authUser.email }
-      : { id: targetUserId || undefined, email: targetEmail || undefined };
+  const identifier = targetsSelf
+    ? { id: authReq.authUser.id, email: authReq.authUser.email }
+    : { id: targetUserId || undefined, email: targetEmail || undefined };
 
+  if (identifier.id === "usr-admin" || (identifier.email && identifier.email === env.adminEmail.trim().toLowerCase())) {
+    throw new AppError("This administrator password is managed through server environment configuration", 409);
+  }
   const updated = await authService.setUserPassword(identifier, newPassword);
   if (!updated) {
     throw new AppError("User not found, or account password is managed via environment configuration", 404);

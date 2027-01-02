@@ -5,7 +5,7 @@ import { NextResponse } from "next/server";
 
 import { AppError } from "./middleware/error.middleware";
 import { extractBearerToken } from "./middleware/auth.middleware";
-import { AuthSession, AuthUser, authService, isFounderRole } from "./services/auth.service";
+import { AuthSession, AuthUser, authService, isBDRole, isFounderRole } from "./services/auth.service";
 import { logger } from "./utils/logger";
 
 // A file parsed from multipart/form-data, shaped to match the subset of
@@ -72,6 +72,8 @@ export type Controller = (req: ExpressRequest, res: ExpressResponse) => Promise<
 export interface HandleOptions {
   /** Require a valid bearer token; attaches authUser/authSession. */
   auth?: boolean;
+  /** Permit BD accounts on self-service and BD routes only. Implies auth. */
+  allowBD?: boolean;
   /** Require a founder role (CEO / Managing Director / Admin). Implies auth. */
   founder?: boolean;
   audit?: (actorId: string | undefined, status: number, action: unknown) => Promise<void>;
@@ -79,9 +81,17 @@ export interface HandleOptions {
 
 type RouteContext = { params?: Record<string, string> | Promise<Record<string, string>> };
 
-export const authenticateRequest = async (request: Request): Promise<AuthSession | null> => {
+export const authenticateRequest = async (
+  request: Request, { allowBD = false }: Pick<HandleOptions, "allowBD"> = {}
+): Promise<AuthSession | null> => {
   const token = extractBearerToken(request.headers.get("authorization") ?? undefined);
-  return token ? authService.getSession(token) : null;
+  // ATS-only routes retain their existing account-status checks. BD and
+  // self-service routes require an active account at the boundary.
+  const session = token ? await authService.getSession(token, { requireActive: allowBD }) : null;
+  if (session && isBDRole(session.user.role) && !allowBD) {
+    throw new AppError("This account only has access to Business Development.", 403);
+  }
+  return session;
 };
 
 // `context` is typed loosely because Next.js generates a distinct RouteContext
@@ -95,8 +105,8 @@ export const handle =
     let response: Response;
     try {
       // Reject unauthenticated uploads before allocating a multipart body.
-      if (options.auth || options.founder) {
-        session = await authenticateRequest(request);
+      if (options.auth || options.founder || options.allowBD) {
+        session = await authenticateRequest(request, options);
         if (!session) {
           throw new AppError("Unauthorized", 401);
         }
@@ -217,7 +227,7 @@ const toResponse = async (res: ShimResponse): Promise<Response> => {
   });
 };
 
-const errorResponse = (error: unknown): Response => {
+export const errorResponse = (error: unknown): Response => {
   const isAppError = error instanceof AppError;
   const customStatusCode = Number((error as { statusCode?: number })?.statusCode);
   const status = isAppError

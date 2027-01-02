@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 
 import "../styles.css";
+import "../public/bd.css";
 
 export const metadata: Metadata = {
   title: "Agodly ATS",

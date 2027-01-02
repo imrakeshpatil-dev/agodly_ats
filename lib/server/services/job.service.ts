@@ -144,6 +144,13 @@ class JobService {
     return serializeJob(job);
   }
 
+  async createBusinessRequirementDraft(tx: Prisma.TransactionClient, input: JobRecord, actor: AuthUser): Promise<Job> {
+    const normalized = normalizeJobInput({
+      ...input, status: "DRAFT", visibilityScope: "RECRUITMENT_TEAM", ownerUserId: null, assignedRecruiterId: null
+    });
+    return this.insertSharedDraft(tx, normalized, actor);
+  }
+
   async createEmailRequirementDraft(tx: Prisma.TransactionClient, input: JobRecord): Promise<Job> {
     const normalized = normalizeJobInput({ ...input, status: "DRAFT", visibilityScope: "RECRUITMENT_TEAM", ownerUserId: null });
     return this.insertSharedDraft(tx, normalized, null);

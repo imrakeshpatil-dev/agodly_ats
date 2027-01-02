@@ -1,12 +1,17 @@
 import { createHash } from "node:crypto";
-import { authenticateRequest } from "@/lib/server/http";
+import { authenticateRequest, errorResponse } from "@/lib/server/http";
 import { authorizationService } from "@/lib/server/services/authorization.service";
 import { prisma } from "@/lib/server/services/prisma.service";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  const session = await authenticateRequest(request);
+  let session;
+  try {
+    session = await authenticateRequest(request);
+  } catch (error) {
+    return errorResponse(error);
+  }
   if (!session) return new Response(null, { status: 401 });
   let context = await authorizationService.currentRequirementContext(session.user);
   if (!context.activeRecruitmentMember && !context.activeRequirementManager) {
@@ -31,9 +36,10 @@ export async function GET(request: Request) {
       const publish = async () => {
         if (stopped) return;
         try {
-          if (ticks > 0 && ticks % 5 === 0) {
+          if (ticks > 0) {
+            // Stop an open stream before publishing another revision after a role change.
             const current = await authenticateRequest(request);
-            context = await authorizationService.currentRequirementContext(session.user);
+            if (current && ticks % 5 === 0) context = await authorizationService.currentRequirementContext(current.user);
             if (!current || (!context.activeRecruitmentMember && !context.activeRequirementManager)) {
               if (!stopped) controller.enqueue(encoder.encode("event: access\ndata: revoked\n\n"));
               stop();

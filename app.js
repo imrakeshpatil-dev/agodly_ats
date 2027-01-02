@@ -280,13 +280,21 @@ const STAGE_BADGE = {
   Dropped: "red"
 };
 
-const USER_ROLE_OPTIONS = ["CEO", "Managing Director", "Admin", "TA Manager", "Recruiter", "Viewer"];
+const BD_ROLES = new Set(["BD Manager", "BD Executive"]);
+const BD_SECTIONS = ["bd", "bd-pipeline", "bd-clients", "bd-tasks", "bd-requirements", "bd-delivery"];
+const USER_ROLE_OPTIONS = ["CEO", "Managing Director", "Admin", "TA Manager", "Recruiter", "Viewer", ...BD_ROLES];
 const FOUNDER_ROLES = new Set(["CEO", "Managing Director", "Admin"]);
 const RECRUITING_ROLES = new Set(["TA Manager", "Recruiter"]);
 const READ_ONLY_ROLES = new Set(["Viewer"]);
 const USER_CREATOR_ROLES = FOUNDER_ROLES;
 
 const SECTION_CONFIG = {
+  bd: { title: "Business Development" },
+  "bd-pipeline": { title: "Sales pipeline" },
+  "bd-clients": { title: "Client accounts" },
+  "bd-tasks": { title: "Tasks & meetings" },
+  "bd-requirements": { title: "Requirements" },
+  "bd-delivery": { title: "Delivery" },
   dashboard: { title: "Dashboard", entity: null },
   candidates: { title: "Candidates", entity: "candidates" },
   "candidate-pool": { title: "Candidate Pool", entity: null },
@@ -1811,6 +1819,13 @@ function onSectionChange(event) {
     const field = event.target.dataset.field;
     if (!field) return;
     ui.users.editDraft[field] = event.target.value;
+    if (field === "role") {
+      const draft = ui.users.editDraft;
+      const current = findById(state.users, ui.users.selectedId);
+      if (current && !isEligibleReportingManager(findById(state.users, draft.managerId), current.id, draft.role)) draft.managerId = "";
+      const fieldNode = document.getElementById("user_managerId")?.closest(".dialog-field");
+      if (fieldNode && current) fieldNode.outerHTML = userManagerSelectField(draft, current);
+    }
     return;
   }
 
@@ -2295,7 +2310,8 @@ function restoreWorkspaceScrollState(snapshot) {
 
 function renderNotificationCenter() {
   if (!el.notificationCenter) return;
-  if (!isAuthenticated()) {
+  el.notificationCenter.hidden = BD_SECTIONS.includes(ui.activeSection);
+  if (!isAuthenticated() || el.notificationCenter.hidden) {
     el.notificationCenter.innerHTML = "";
     return;
   }
@@ -2525,7 +2541,7 @@ function enforceActiveSectionAccess() {
   if (!isAuthenticated()) return;
   const allowedSections = getAllowedSectionsForCurrentUser();
   if (!allowedSections.has(ui.activeSection)) {
-    ui.activeSection = "dashboard";
+    ui.activeSection = BD_ROLES.has(auth.user?.role) ? "bd" : "dashboard";
   }
 }
 
@@ -2578,8 +2594,9 @@ function getAllowedSectionsForCurrentUser() {
   ]);
 
   const role = normalizeUserRole(getCurrentUser()?.role);
+  if (BD_ROLES.has(role)) return new Set(BD_SECTIONS);
   if (ui.agents && canOpenAgentCentre()) founderSections.add("ai-agents");
-  if (canCurrentUserAccessExecutiveFinance()) return new Set([...founderSections, "revenue"]);
+  if (canCurrentUserAccessExecutiveFinance()) return new Set([...founderSections, "revenue", ...BD_SECTIONS]);
   if (canCurrentUserAccessFounderWorkspace()) return founderSections;
   if (READ_ONLY_ROLES.has(role)) return viewerSections;
   if (role === "TA Manager") return managerSections;
@@ -2589,8 +2606,10 @@ function getAllowedSectionsForCurrentUser() {
 function renderToolbar() {
   const config = SECTION_CONFIG[ui.activeSection];
   el.pageTitle.textContent = config.title;
-  el.searchInput.hidden = ui.activeSection === "ai-agents";
-  if (el.periodFilter) el.periodFilter.hidden = ["ai-agents", "revenue", "recruiter-performance", "leaderboard", "team-dashboard"].includes(ui.activeSection);
+  const business = BD_SECTIONS.includes(ui.activeSection);
+  el.layout?.classList.toggle("bd-open", business);
+  el.searchInput.hidden = business || ui.activeSection === "ai-agents";
+  if (el.periodFilter) el.periodFilter.hidden = business || ["ai-agents", "revenue", "recruiter-performance", "leaderboard", "team-dashboard"].includes(ui.activeSection);
   el.searchInput.placeholder = canCurrentUserAccessFounderWorkspace()
     ? "Search candidates, jobs, clients"
     : "Search my candidates and assigned jobs";
@@ -2611,7 +2630,58 @@ function renderToolbar() {
   el.newRecordBtn.textContent = addable ? `Add ${singularLabel(config.title)}` : "Create";
 }
 
+// Load this workspace only after access checks. Never persist the BD
+// snapshot or its contacts to the legacy browser-state cache.
+let bdScript;
+function openBDWorkspace(section) {
+  const session = auth.token;
+  const root = el.sectionContainer;
+  const current = () => session === auth.token && isAuthenticated() && BD_SECTIONS.includes(ui.activeSection);
+  async function request(body) {
+    if (!current()) throw new Error("Session changed.");
+    const response = await fetch(buildApiUrl("/api/bd"), {
+      method: body ? "POST" : "GET",
+      headers: getAuthHeaders({ Accept: "application/json", "Content-Type": "application/json" }),
+      cache: "no-store",
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const payload = await response.json().catch(() => null);
+    if (!current()) throw new Error("Session changed.");
+    if (response.status === 401) {
+      void logoutCurrentUser();
+      throw new Error("Sign in again.");
+    }
+    if (!response.ok || !payload?.success) throw new Error(payload?.error?.message || "Could not load Business Development.");
+    return payload.data;
+  }
+  const mount = () => {
+    if (current() && section === ui.activeSection) {
+      window.AgodlyBD.mount({ root, section, user: auth.user, request, navigate: goToSection });
+    }
+  };
+  if (window.AgodlyBD) return mount();
+  root.textContent = "Loading Business Development…";
+  if (!bdScript) {
+    bdScript = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "/bd.js";
+      script.onload = () => window.AgodlyBD ? resolve() : reject();
+      script.onerror = reject;
+      document.head.appendChild(script);
+    });
+  }
+  bdScript.then(mount, () => {
+    bdScript = null;
+    if (current()) root.textContent = "Could not load Business Development. Select the section again to retry.";
+  });
+}
+
 function renderSection() {
+  if (isAuthenticated() && BD_SECTIONS.includes(ui.activeSection)) {
+    el.sectionContainer.classList.remove("analytics-portal");
+    return openBDWorkspace(ui.activeSection);
+  }
+  window.AgodlyBD?.unmount();
   const analyticsSections = new Set(["revenue", "recruiter-performance", "leaderboard", "team-dashboard"]);
   el.sectionContainer?.classList.toggle("analytics-portal", isAuthenticated() && analyticsSections.has(ui.activeSection));
   if (!isAuthenticated()) {
@@ -7963,18 +8033,20 @@ function getTeamVisibilityHealth() {
 function getReportingManagerForUser(user) {
   const managerId = resolveManagerIdForUser(user);
   const manager = managerId ? findById(state.users, managerId) : null;
-  return isEligibleReportingManager(manager, user?.id) ? manager : null;
+  return isEligibleReportingManager(manager, user?.id, user?.role) ? manager : null;
 }
 
-function getEligibleReportingManagers(excludedUserId = "") {
+function getEligibleReportingManagers(excludedUserId = "", role = "") {
   return state.users
-    .filter((user) => isEligibleReportingManager(user, excludedUserId))
+    .filter((user) => isEligibleReportingManager(user, excludedUserId, role))
     .sort((left, right) => String(left.name || "").localeCompare(String(right.name || "")));
 }
 
-function isEligibleReportingManager(user, excludedUserId = "") {
+function isEligibleReportingManager(user, excludedUserId = "", role = "") {
   if (!user || String(user.id || "") === String(excludedUserId || "")) return false;
   if (normalizeUserStatus(user.status) !== "Active") return false;
+  if (role === "BD Executive") return ["CEO", "Managing Director", "BD Manager"].includes(user.role);
+  if (role === "BD Manager") return ["CEO", "Managing Director"].includes(user.role);
   return ["CEO", "Managing Director", "Admin", "TA Manager"].includes(normalizeUserRole(user.role));
 }
 
@@ -8088,6 +8160,7 @@ function userSelectField(label, field, value, options) {
 function userManagerSelectField(draft, editedUser) {
   return renderReportingManagerSelect({
     managerId: draft.managerId,
+    role: draft.role,
     excludedUserId: editedUser.id,
     id: "user_managerId",
     action: "user-profile-field",
@@ -8095,8 +8168,8 @@ function userManagerSelectField(draft, editedUser) {
   });
 }
 
-function renderReportingManagerSelect({ managerId = "", excludedUserId = "", id, action = "", requiredForRecruiter = false }) {
-  const eligibleManagers = getEligibleReportingManagers(excludedUserId);
+function renderReportingManagerSelect({ role = "", managerId = "", excludedUserId = "", id, action = "", requiredForRecruiter = false }) {
+  const eligibleManagers = getEligibleReportingManagers(excludedUserId, role);
   const selectedManagerId = String(managerId || "");
   return `
     <div class="dialog-field">
@@ -8105,7 +8178,7 @@ function renderReportingManagerSelect({ managerId = "", excludedUserId = "", id,
         <option value="">No manager assigned</option>
         ${eligibleManagers.map((manager) => `<option value="${escapeHtml(manager.id)}" ${selectedManagerId === String(manager.id) ? "selected" : ""}>${escapeHtml(manager.name)} · ${escapeHtml(manager.role)}</option>`).join("")}
       </select>
-      <small>${requiredForRecruiter ? "Recruiters require a manager account to see direct-team jobs." : "Uses the manager’s account, not free text. This controls direct-team job visibility."}</small>
+      <small>${requiredForRecruiter ? "Recruiters require a manager account to see direct-team jobs." : BD_ROLES.has(role) ? "This determines which BD manager can view the account pipeline." : "Choose the reporting manager. This controls direct-team job visibility."}</small>
     </div>
   `;
 }
@@ -9742,6 +9815,18 @@ function getAccessControlRows() {
         "End-to-end recruitment handling for their candidates: upload CVs, edit profiles, move pipeline stages, run AI Match, schedule interviews, and track own performance"
     },
     {
+      role: "BD Manager",
+      roles: ["BD Manager"],
+      scope: "Own and direct reports’ BD accounts",
+      controls: "Manage account assignments, contacts, follow-ups, draft requirements and review delivery totals"
+    },
+    {
+      role: "BD Executive",
+      roles: ["BD Executive"],
+      scope: "Own BD accounts",
+      controls: "Manage prospects, contacts, tasks, draft requirements and client feedback"
+    },
+    {
       role: "Viewer",
       roles: ["Viewer"],
       scope: "Read-only assigned workspace",
@@ -9850,7 +9935,7 @@ function canCurrentUserManageUsers() {
 function canCurrentUserWriteRecords() {
   const user = getCurrentUser();
   if (!user) return false;
-  return !READ_ONLY_ROLES.has(normalizeUserRole(user.role));
+  return !BD_ROLES.has(user.role) && !READ_ONLY_ROLES.has(normalizeUserRole(user.role));
 }
 
 function canCurrentUserAccessFounderWorkspace() {
@@ -10183,21 +10268,21 @@ async function saveUserProfileEdits() {
     return;
   }
 
+  const manager = findById(state.users, draft.managerId);
+  if (role === "Recruiter" && !manager) {
+    alert("Recruiters need an active manager account to see direct-team jobs.");
+    return;
+  }
+  if (draft.managerId && !isEligibleReportingManager(manager, user.id, role)) {
+    alert("Choose an active reporting manager who is eligible for this role.");
+    return;
+  }
   user.name = sanitizeLine(draft.name, 80);
   user.email = email;
   user.phone = sanitizeLine(draft.phone, 40);
   user.role = role;
   user.status = status;
   user.team = sanitizeLine(draft.team || "Recruiting", 80) || "Recruiting";
-  const manager = findById(state.users, draft.managerId);
-  if (role === "Recruiter" && !manager) {
-    alert("Recruiters need an active manager account to see direct-team jobs.");
-    return;
-  }
-  if (draft.managerId && !isEligibleReportingManager(manager, user.id)) {
-    alert("Choose an active CEO, Managing Director, Admin, or TA Manager account as the reporting manager.");
-    return;
-  }
   user.managerId = manager ? String(manager.id) : "";
   user.manager = manager ? String(manager.name || "") : "";
   user.managerEmail = manager ? normalizeEmail(manager.email) : "";
@@ -10273,7 +10358,7 @@ async function submitPasswordDialog(data) {
   el.recordForm?.reset();
   closeRecordDialog();
   try {
-    await saveAndRenderSyncNow("User synced.");
+    if (!BD_ROLES.has(currentUser.role)) await saveAndRenderSyncNow("User synced.");
     await apiSetUserPassword(user, password);
   } catch (error) {
     alert(error instanceof Error ? error.message : "Password could not be saved on the server.");
@@ -10311,7 +10396,7 @@ function isEnvironmentManagedUser(user) {
 function normalizeMonthlyTarget(value, role) {
   const parsed = Number(value);
   if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed);
-  if (FOUNDER_ROLES.has(normalizeUserRole(role))) return 0;
+  if (FOUNDER_ROLES.has(normalizeUserRole(role)) || BD_ROLES.has(role)) return 0;
   return 25;
 }
 
@@ -15456,6 +15541,15 @@ function openCreateDialog() {
     })
     .join("");
 
+  if (entity === "users") {
+    const role = document.getElementById("dialog_role");
+    role?.addEventListener("change", () => {
+      const reporting = document.getElementById("dialog_managerId");
+      if (reporting) reporting.closest(".dialog-field").outerHTML = renderReportingManagerSelect({
+        role: role.value, managerId: reporting.value, id: reporting.id, requiredForRecruiter: role.value === "Recruiter"
+      });
+    });
+  }
   el.recordDialog.showModal();
 }
 
@@ -15739,8 +15833,8 @@ async function onSubmitRecord(event) {
       return;
     }
 
-    if (managerId && !isEligibleReportingManager(manager)) {
-      alert("Choose an active CEO, Managing Director, Admin, or TA Manager account as the reporting manager.");
+    if (managerId && !isEligibleReportingManager(manager, "", role)) {
+      alert("Choose an active reporting manager who is eligible for this role.");
       return;
     }
 
@@ -15751,7 +15845,7 @@ async function onSubmitRecord(event) {
       phone: String(data.phone || "").trim(),
       role,
       status: normalizeUserStatus(data.status),
-      team: String(data.team || "Recruiting").trim() || "Recruiting",
+      team: String(data.team || "").trim() || (BD_ROLES.has(role) ? "Business Development" : "Recruiting"),
       managerId: manager ? String(manager.id) : "",
       manager: manager ? String(manager.name || "") : "",
       managerEmail: manager ? normalizeEmail(manager.email) : "",
@@ -16023,6 +16117,7 @@ async function validateStoredSession() {
     }
 
     auth.user = normalizeAuthUser(payload.user);
+    if (BD_ROLES.has(auth.user?.role)) localStorage.removeItem(STORAGE_KEY);
     auth.isChecking = false;
     state = emptyState();
     persistAuthState();
@@ -16039,6 +16134,8 @@ async function validateStoredSession() {
 }
 
 async function logoutCurrentUser() {
+  window.AgodlyBD?.reset();
+  ui.activeSection = "dashboard";
   requirementStreamAbort?.abort();
   requirementStreamSession = "";
   requirementSnapshotVersion++;
@@ -16161,6 +16258,7 @@ async function checkBackendHealth() {
 }
 
 async function hydrateStateFromBackend(options = {}) {
+  if (BD_ROLES.has(auth.user?.role)) return;
   if (ui.isHydratingFromBackend) return;
 
   const background = Boolean(options.background);
@@ -16226,6 +16324,7 @@ function startSharedStateRefresh() {
 }
 
 async function refreshSharedStateFromBackendIfIdle() {
+  if (BD_SECTIONS.includes(ui.activeSection)) return false;
   if (
     !ui.api.connected ||
     !ui.bootstrapLoaded ||
@@ -16245,6 +16344,7 @@ async function refreshSharedStateFromBackendIfIdle() {
 }
 
 function scheduleBackendStateSync() {
+  if (BD_ROLES.has(auth.user?.role)) return;
   if (!ui.api.connected || ui.isHydratingFromBackend || !isAuthenticated()) return;
 
   if (ui.backendSyncTimerId) {
@@ -16258,6 +16358,7 @@ function scheduleBackendStateSync() {
 }
 
 async function syncStateToBackend(options = {}) {
+  if (BD_ROLES.has(auth.user?.role)) return false;
   const force = Boolean(options.force);
   if (!ui.api.connected || ui.isHydratingFromBackend || !auth.token) return false;
   if (ui.backendSyncInFlight && !force) return false;
@@ -16268,6 +16369,7 @@ async function syncStateToBackend(options = {}) {
   }
 
   ui.backendSyncInFlight = true;
+  const session = auth.token;
   const startingRequirementVersion = requirementSnapshotVersion;
   try {
     const response = await fetch(buildApiUrl(API_ROUTES.bootstrapSync), {
@@ -16279,6 +16381,7 @@ async function syncStateToBackend(options = {}) {
     });
 
     const payload = await response.json().catch(() => ({}));
+    if (session !== auth.token) return false;
 
     if (!response.ok) {
       throw new Error(payload?.error?.message || `Backend sync failed with HTTP ${response.status}`);
@@ -16345,7 +16448,7 @@ function loadState() {
 }
 
 function saveState(value) {
-  if (!isAuthenticated()) return;
+  if (!isAuthenticated() || BD_ROLES.has(auth.user?.role)) return;
   localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizeStateForBrowserStorage(value)));
 }
 
@@ -16446,6 +16549,8 @@ function normalizeUsers(items) {
       status: normalizeUserStatus(item.status),
       team: String(item.team || "Recruiting"),
       manager: String(item.manager || ""),
+      managerId: String(item.managerId || ""),
+      managerEmail: String(item.managerEmail || ""),
       monthlyTarget: Number(item.monthlyTarget || normalizeMonthlyTarget("", normalizeUserRole(item.role))),
       revenueTarget: normalizeRevenueTarget(item.revenueTarget),
       passwordHash: String(item.passwordHash || ""),

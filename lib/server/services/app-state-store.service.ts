@@ -1,4 +1,7 @@
-import { guardClientSync } from "./client-aliases";
+import { AppError } from "../middleware/error.middleware";
+import { prisma } from "./prisma.service";
+import type { Prisma } from "@prisma/client";
+import { clientKey, guardClientSync } from "./client-aliases";
 import { promises as fs } from "fs";
 import path from "path";
 
@@ -43,7 +46,7 @@ class AppStateStoreService {
       bulkUpload,
       users: this.state.users.map(sanitizeUserForSnapshot),
       candidates: candidates.map((item) => ({ ...item })),
-      clients: this.state.clients.map((item) => ({ ...item })),
+      clients: await this.getClients(),
       jobs: this.state.jobs.map((item) => ({ ...item })),
       interviews: this.state.interviews.map((item) => ({ ...item })),
       placements: this.state.placements.map((item) => ({ ...item })),
@@ -63,6 +66,7 @@ class AppStateStoreService {
 
   async getClients(): Promise<Array<Record<string, unknown>>> {
     await this.ensureLoaded();
+    await this.readCurrentDirectory(prisma);
     return this.state.clients.map((item) => ({ ...item }));
   }
 
@@ -81,55 +85,67 @@ class AppStateStoreService {
     await this.persist();
   }
 
-  /**
-   * Sets a stored user's password hash in place, preserving every other field.
-   * Matches by id first, then by (case-insensitive) email. Returns false when no
-   * matching user exists (e.g. the env-based admin, which has no stored record).
-   */
+  // Resolve both identifiers and change the password on the current record.
+  // Writing a cached snapshot here could revert a role change from another worker.
   async setUserPassword(
     identifier: { id?: string; email?: string },
     passwordHash: string
   ): Promise<boolean> {
-    await this.ensureLoaded();
-
     const wantedId = String(identifier.id || "").trim();
     const wantedEmail = String(identifier.email || "").trim().toLowerCase();
+    if ((!wantedId && !wantedEmail) || wantedId === "usr-admin") return false;
 
-    const user = this.state.users.find((item) => {
-      const id = String(item.id || "").trim();
-      const email = String(item.email || "").trim().toLowerCase();
-      if (wantedId && id && id === wantedId) return true;
-      if (wantedEmail && email && email === wantedEmail) return true;
-      return false;
+    await this.ensureLoaded();
+    const updated = await prisma.$transaction(async db => {
+      const where = { key: this.stateKey };
+      const state = (await db.runtimeState.findUnique({ where }))?.value;
+      if (!state || typeof state !== "object" || Array.isArray(state) || !Array.isArray(state.users)) return null;
+      const users = state.users.filter((item): item is Prisma.JsonObject =>
+        item !== null && typeof item === "object" && !Array.isArray(item));
+      const matches = users.filter(item => {
+        const email = String(item.email || "").trim().toLowerCase();
+        const id = String(item.id || email).trim();
+        return id !== "usr-admin" && (!wantedId || id === wantedId) && (!wantedEmail || email === wantedEmail);
+      });
+      if (matches.length !== 1) return null;
+
+      const user = matches[0];
+      user.passwordHash = passwordHash;
+      user.passwordSetAt = new Date().toISOString();
+      user.authProvider = "password";
+      delete user.password;
+      await db.runtimeState.update({ where, data: { value: state } });
+      return users;
     });
-
-    if (!user) return false;
-
-    user.passwordHash = passwordHash;
-    user.passwordSetAt = new Date().toISOString();
-    user.authProvider = "password";
-    delete user.password; // drop any legacy plaintext password field
-
-    await this.persist();
+    if (!updated) return false;
+    this.state.users = updated;
     return true;
   }
 
   async updateState(payload: AppStateStorePayload): Promise<void> {
     await this.ensureLoaded();
+    if (payload.clients) {
+      await this.readCurrentDirectory(prisma);
+      const names = new Map(this.state.clients.filter(c => String(c.id).startsWith("bd-client-"))
+        .map(c => [clientKey(String(c.name)), c.id]));
+      if (payload.clients.some(c => {
+        const existingId = names.get(clientKey(String(c.name)));
+        return existingId && existingId !== c.id;
+      })) throw new AppError("This client was already onboarded. Refresh the client list.",409);
+    }
     await guardClientSync(payload, this.state.clients);
 
     if (payload.bulkUpload && typeof payload.bulkUpload === "object" && !Array.isArray(payload.bulkUpload)) {
       this.state.bulkUpload = { ...payload.bulkUpload };
     }
 
-    this.state.users = mergeUserRowsPreservingSecrets(payload.users, this.state.users);
     this.state.clients = mergeRowsByIdentity(payload.clients, this.state.clients);
     this.state.jobs = mergeRowsByIdentity(payload.jobs, this.state.jobs, { preferNewestUpdatedAt: true });
     this.state.interviews = mergeRowsByIdentity(payload.interviews, this.state.interviews);
     this.state.placements = mergeRowsByIdentity(payload.placements, this.state.placements);
     this.state.activities = mergeRowsByIdentity(payload.activities, this.state.activities);
 
-    await this.persist();
+    await this.persist(payload.users);
   }
 
   async updateBulkUploadForUser(ownerId: string, bulkUpload: Record<string, unknown>): Promise<void> {
@@ -207,8 +223,30 @@ class AppStateStoreService {
     this.initialized = true;
   }
 
-  private async persist(): Promise<void> {
-    await runtimeStateService.set(this.stateKey, this.state);
+  // BD onboarding commits a new client in a separate request. Preserve that
+  // addition even when an older, already-loaded worker saves an ATS snapshot.
+  private async readCurrentDirectory(tx: Prisma.TransactionClient) {
+    const [saved] = await tx.$queryRaw<Array<{ clients: string | null; users: string | null }>>`
+      SELECT json_extract(value, '$.clients') AS clients, json_extract(value, '$.users') AS users
+      FROM RuntimeState WHERE key = 'app-state'`;
+    const clients = normalizeRows(JSON.parse(saved?.clients || "[]"), []);
+    for (const row of clients) {
+      if (String(row.id).startsWith("bd-client-") && !this.state.clients.some(c => c.id === row.id)) {
+        this.state.clients.push({ ...row });
+      }
+    }
+    return saved?.users ? normalizeRows(JSON.parse(saved.users), []) : null;
+  }
+
+  private async persist(userUpdates?: AppStateStorePayload["users"]): Promise<void> {
+    await prisma.$transaction(async tx => {
+      const committedUsers = await this.readCurrentDirectory(tx);
+      this.state.users = mergeUserRowsPreservingSecrets(userUpdates, committedUsers ?? this.state.users);
+      const value = JSON.parse(JSON.stringify(this.state)) as Prisma.InputJsonValue;
+      await tx.runtimeState.upsert({
+        where: { key: this.stateKey }, create: { key: this.stateKey, value }, update: { value }
+      });
+    });
   }
 
   private async loadLegacyFile(): Promise<void> {
@@ -273,6 +311,17 @@ const mergeUserRowsPreservingSecrets = (
     if (id) emittedKeys.add(`id:${id}`);
     if (email) emittedKeys.add(`email:${email}`);
 
+    // Older ATS tabs do not recognise BD roles. A full-state sync from one
+    // must not turn a BD user into a recruiter or drop the reporting line.
+    if (existing && [existing.role, user.role].some(role => role === "BD Manager" || role === "BD Executive")) {
+      const savedAt = Date.parse(String(existing.updatedAt ?? "")) || 0;
+      const incomingAt = Date.parse(String(user.updatedAt ?? "")) || 0;
+      if (incomingAt <= savedAt) return { ...existing };
+    }
+    if (existing && !("managerId" in user) && user.manager === existing.manager) {
+      merged.managerId = existing.managerId;
+      merged.managerEmail = existing.managerEmail;
+    }
     if (!merged.passwordHash && existing?.passwordHash) {
       merged.passwordHash = existing.passwordHash;
     }
