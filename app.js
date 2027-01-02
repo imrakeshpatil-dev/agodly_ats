@@ -5464,6 +5464,7 @@ function renderJobsListSection() {
   );
   const hasJobListFilters = hasLocalJobListFilters || Boolean(String(ui.search || "").trim());
   const jobCountLabel = `${jobs.length} of ${jobsBeforeListFilters.length} job${jobsBeforeListFilters.length === 1 ? "" : "s"}`;
+  const canChangeStatus = canManageRequirements();
   const canDeletePermanently = canCurrentUserAccessFounderWorkspace();
   if (!ui.jobs.insightsLoading && !Array.isArray(ui.jobs.insights) && !ui.jobs.insightsError) {
     queueMicrotask(() => void loadJobInsights());
@@ -5547,7 +5548,8 @@ function renderJobsListSection() {
                 .map((job) => {
                   const client = findById(state.clients, job.clientId);
                   const owner = findById(state.users, job.assignedRecruiterId);
-                  const sheetItem = canManageRequirements() && ui.jobs.sheetReview?.data?.items.find(row => row.jobId === job.id);
+                  const awaitingApproval = isSharedRequirement(job) && normalizeJobStatus(job.status) === "DRAFT";
+                  const sheetItem = canChangeStatus && ui.jobs.sheetReview?.data?.items.find(row => row.jobId === job.id);
                   return `
                     <tr class="jobs-table-row">
                       <td><div class="jobs-role-cell"><strong>${escapeHtml(job.title)}</strong><span>${escapeHtml(job.priority ? `${toTitleCase(String(job.priority).toLowerCase())} priority` : "Standard priority")}</span></div></td>
@@ -5558,8 +5560,8 @@ function renderJobsListSection() {
                         <span class="jobs-cell-note">${escapeHtml(job.primaryTimeZone || "No time zone")}</span>
                       </td>
                       <td>
-                        ${isSharedRequirement(job) && (!canManageRequirements() || normalizeJobStatus(job.status) === "DRAFT")
-                          ? escapeHtml(normalizeJobStatus(job.status) === "DRAFT" ? "Awaiting approval" : displayJobStatus(job.status))
+                        ${!canChangeStatus || awaitingApproval
+                          ? statusBadge(awaitingApproval ? "Awaiting approval" : displayJobStatus(job.status))
                           : `<select class="job-status-select" data-action="job-status-change" data-job-id="${escapeHtml(job.id)}" aria-label="Change status for ${escapeHtml(job.title)}">
                             ${JOB_STATUS_OPTIONS.map(status => `<option value="${status}" ${normalizeJobStatus(job.status) === status ? "selected" : ""}>${displayJobStatus(status)}</option>`).join("")}
                           </select>`}
@@ -5572,13 +5574,13 @@ function renderJobsListSection() {
                         <details class="job-actions-menu">
                           <summary class="tool-btn" aria-label="Actions for ${escapeHtml(job.title)}">Actions</summary>
                           <div class="job-actions-popover">
-                            ${!isSharedRequirement(job) || canManageRequirements() || normalizeJobStatus(job.status) === "DRAFT" ? `<button type="button" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Edit job</button>` : ""}
-                            ${isSharedRequirement(job) && canManageRequirements() && normalizeJobStatus(job.status) === "DRAFT" ? requirementApprovalButton(job, ui.jobs.sheetReview, sheetItem) : ""}
+                            ${!isSharedRequirement(job) || canChangeStatus || awaitingApproval ? `<button type="button" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Edit job</button>` : ""}
+                            ${canChangeStatus && awaitingApproval ? requirementApprovalButton(job, ui.jobs.sheetReview, sheetItem) : ""}
                             <button type="button" data-action="run-job-ai-shortlist" data-job-id="${escapeHtml(job.id)}">AI shortlist</button>
                             <button type="button" data-action="view-job-audit" data-job-id="${escapeHtml(job.id)}">View history</button>
                             <button type="button" data-action="duplicate-job" data-job-id="${escapeHtml(job.id)}">Duplicate as draft</button>
                             <button type="button" data-action="build-job-candidate-pool" data-job-id="${escapeHtml(job.id)}">Build candidate pool</button>
-                            ${normalizeJobStatus(job.status) !== "ARCHIVED" && (!isSharedRequirement(job) || canManageRequirements()) ? `<button type="button" data-action="archive-job" data-job-id="${escapeHtml(job.id)}">Archive safely</button>` : ""}
+                            ${canChangeStatus && normalizeJobStatus(job.status) !== "ARCHIVED" ? `<button type="button" data-action="archive-job" data-job-id="${escapeHtml(job.id)}">Archive safely</button>` : ""}
                             ${canDeletePermanently ? `<button class="danger" type="button" data-action="delete-job-permanently" data-job-id="${escapeHtml(job.id)}">Delete permanently</button>` : ""}
                           </div>
                         </details>
@@ -13908,6 +13910,7 @@ async function loadJobInsights() {
 }
 
 async function changeJobStatusViaApi(jobId, status) {
+  if (!canManageRequirements()) return;
   const job = findById(state.jobs, jobId);
   if (!job || normalizeJobStatus(job.status) === normalizeJobStatus(status)) return;
   if (isSharedRequirement(job) && normalizeJobStatus(job.status) === "DRAFT" && normalizeJobStatus(status) === "ACTIVE") {
@@ -13949,6 +13952,7 @@ async function changeJobStatusViaApi(jobId, status) {
 }
 
 async function archiveJobViaApi(jobId) {
+  if (!canManageRequirements()) return;
   const job = findById(state.jobs, jobId);
   if (!job) return;
   const reason = prompt(`Why are you archiving “${job.title}”?`);

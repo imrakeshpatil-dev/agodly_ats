@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 
 import {
   assertJobStatusTransition,
@@ -129,4 +130,44 @@ test("job creation guides JD extraction, review, routing, and publish readiness"
   assert.match(browser, /renderJobPublishReadiness/);
   assert.match(browser, /Complete these essentials before publishing/);
   assert.match(browser, /assignedRecruiterId/);
+});
+
+test("Jobs shows recruiters status badges and filters without status or archive actions", async () => {
+  const source = await read("app.js");
+  const helpers = ["renderJobsListSection", "canManageRequirements", "isSharedRequirement",
+    "normalizeJobStatus", "displayJobStatus", "statusBadge", "escapeHtml", "findById",
+    "normalizeWorkModeLabel", "normalizeJobType"].map(name => {
+    const start = source.indexOf("function " + name + "(");
+    assert.notEqual(start, -1, name);
+    return source.slice(start, source.indexOf("\n}", start) + 2);
+  }).join("\n");
+  const jobs = [
+    { id: "old", title: "One", visibilityScope: "DIRECT_TEAM", status: "ACTIVE" },
+    { id: "org", title: "Two", visibilityScope: "ORGANIZATION", status: "CLOSED" },
+    { id: "shared", title: "Three", visibilityScope: "RECRUITMENT_TEAM", status: "ON_HOLD" },
+    { id: "draft", title: "Four", visibilityScope: "RECRUITMENT_TEAM", status: "DRAFT" }
+  ];
+  const empty = () => "";
+  const render = (role: string) => runInNewContext(helpers + "\nrenderJobsListSection()", {
+    getCurrentUser: () => ({ role }), normalizeUserRole: String, filteredJobs: () => jobs,
+    state: { clients: [], users: [] }, ui: { jobs: { insights: [] } },
+    canCurrentUserAccessFounderWorkspace: () => false, JOB_STATUS_OPTIONS: ["ACTIVE", "CLOSED"],
+    formatJobCommercials: empty, renderSharedRequirements: empty, renderJdCandidateMatchWorkspace: empty,
+    renderHiringDemandInsights: empty, renderJobAiShortlistPanel: empty, renderTitanIntakeReview: empty,
+    renderJobAuditPanel: empty, requirementApprovalButton: () => "Approve and activate"
+  }) as string;
+  for (const role of ["Recruiter", "Viewer"]) {
+    const html = render(role);
+    assert.doesNotMatch(html, /job-status-change|archive-job|Approve and activate/);
+    assert.match(html, /jobs-status-filter/);
+    for (const label of ["Active", "Closed", "On Hold", "Awaiting approval"]) {
+      assert.ok(html.includes(">" + label + "</span>"), label);
+    }
+  }
+  for (const role of ["CEO", "Managing Director", "TA Manager"]) {
+    const html = render(role);
+    assert.equal(html.match(/data-action="job-status-change"/g)?.length, 3);
+    assert.match(html, /archive-job/);
+    assert.match(html, /Approve and activate/);
+  }
 });

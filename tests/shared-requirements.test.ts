@@ -26,6 +26,7 @@ test("shared requirements protect approval, live state, candidate ownership and 
   const jobs = await import("../app/api/jobs/route");
   const job = await import("../app/api/jobs/[id]/route");
   const status = await import("../app/api/jobs/[id]/status/route");
+  const archive = await import("../app/api/jobs/[id]/archive/route");
   const submission = await import("../app/api/jobs/[id]/submissions/route");
   const ledger = await import("../app/api/jobs/submissions/route");
   const live = await import("../app/api/jobs/live/route");
@@ -117,6 +118,7 @@ test("shared requirements protect approval, live state, candidate ownership and 
   }
   await expectStatus(jobs.POST(req("md", "/api/jobs", "POST", { ...details, status: "ACTIVE" })), 409);
   await expectStatus(setStatus("rec-a", "ACTIVE", saved.updatedAt), 403);
+  await expectStatus(archive.POST(req("rec-a", url + "/archive", "POST", { reason: "Draft" }), params), 403);
   await expectStatus(submit("rec-a", a.id), 404);
   assert.equal((await live.GET(req("viewer", "/api/jobs/live"))).status, 403);
   assert.equal((await live.GET(req("later-inactive", "/api/jobs/live"))).status, 403);
@@ -139,6 +141,7 @@ test("shared requirements protect approval, live state, candidate ownership and 
   assert.ok(JSON.stringify(snap).includes(id));
   assert.ok(!JSON.stringify(snap).includes("Example Candidate A"));
   await expectStatus(job.PATCH(req("rec-a", url, "PATCH", { title: "Edit shared posting" }), params), 403);
+  await expectStatus(setStatus("rec-a", "CLOSED"), 403);
   await expectStatus(submit("viewer", a.id), 403);
   await expectStatus(submit("rec-b", a.id), 404);
   await expectStatus(candidate.GET(req("rec-b", "/api/candidates/" + a.id), { params: { id: a.id } }), 404);
@@ -213,6 +216,46 @@ test("shared requirements protect approval, live state, candidate ownership and 
     assert.ok(!approved.assignedRecruiterId);
     assert.equal(approved.status, "ACTIVE");
     assert.equal(await prisma.jobAudit.count({ where: { jobId: draft.id, action: "APPROVED" } }), 1);
+  });
+  await t.test("recruiters can still update their own candidate stages and draft details", async () => {
+    const moved = await expectStatus(candidate.PUT(req("rec-b", "/api/candidates/" + c.id,
+      "PUT", { stage: "On Hold" }), { params: { id: c.id } }), 200);
+    assert.equal(moved.candidate.stage, "On Hold");
+    assert.equal(moved.candidate.ownerUserId, "rec-b");
+    const draft = (await expectStatus(jobs.POST(req("rec-a", "/api/jobs", "POST", details)), 201)).data.job;
+    const edited = await expectStatus(job.PATCH(req("rec-a", "/api/jobs/" + draft.id, "PATCH",
+      { title: "Updated draft", status: "DRAFT" }), { params: { id: draft.id } }), 200);
+    assert.equal(edited.data.job.status, "DRAFT");
+    assert.equal(edited.data.job.title, "Updated draft");
+  });
+  await t.test("legacy owners and assignees can view jobs but cannot change status or archive", async () => {
+    for (const scope of ["DIRECT_TEAM", "ORGANIZATION"]) {
+      const legacy = await prisma.job.create({ data: {
+        ...details, visibilityScope: scope, status: "ACTIVE",
+        ...(scope === "DIRECT_TEAM" ? { ownerUserId: "rec-a" } : { assignedRecruiterId: "rec-a" })
+      } });
+      const path = "/api/jobs/" + legacy.id;
+      const route = { params: { id: legacy.id } };
+      const change = (actor: string, next: string) => status.POST(req(actor, path + "/status", "POST",
+        { status: next, reason: "Synthetic test" }), route);
+      await expectStatus(job.GET(req("rec-a", path), route), 200);
+      for (const next of ["PAUSED", "ON_HOLD", "FILLED", "CANCELLED", "CLOSED", "ARCHIVED"]) {
+        await expectStatus(change("rec-a", next), 403);
+      }
+      await expectStatus(archive.POST(req("rec-a", path + "/archive", "POST", { reason: "Test" }), route), 403);
+      await expectStatus(job.PATCH(req("rec-a", path, "PATCH", { status: "CLOSED" }), route), 403);
+      await expectStatus(change("manager-b", "CLOSED"), 403);
+      assert.deepEqual(await prisma.job.findUniqueOrThrow({ where: { id: legacy.id } }), legacy);
+      assert.equal(await prisma.jobAudit.count({ where: { jobId: legacy.id } }), 0);
+      await expectStatus(change("manager-a", "CLOSED"), 200);
+      await expectStatus(change("rec-a", "ACTIVE"), 403);
+      assert.equal((await prisma.job.findUniqueOrThrow({ where: { id: legacy.id } })).status, "CLOSED");
+      await expectStatus(change("md", "ACTIVE"), 200);
+      await expectStatus(archive.POST(req("manager-a", path + "/archive", "POST", { reason: "Test" }), route), 200);
+      await expectStatus(change("rec-a", "DRAFT"), 403);
+      assert.equal((await prisma.job.findUniqueOrThrow({ where: { id: legacy.id } })).status, "ARCHIVED");
+      assert.equal(await prisma.jobAudit.count({ where: { jobId: legacy.id } }), 3);
+    }
   });
   assert.equal(network.mock.callCount(), 0);
 });

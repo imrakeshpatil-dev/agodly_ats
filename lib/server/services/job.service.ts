@@ -179,6 +179,7 @@ class JobService {
     const requestedStatus = input.status === undefined ? existing.status : input.status;
     const nextStatus = normalizeJobStatus(requestedStatus);
     if (nextStatus !== normalizeJobStatus(existing.status)) {
+      this.assertStatusManager(context);
       throw new AppError("Use the job status endpoint to change status", 409);
     }
 
@@ -223,15 +224,12 @@ class JobService {
     context: AuthorizationContext, jobId: string, statusInput: unknown, reasonInput: unknown,
     reviewedRevision?: unknown, draftEdits?: unknown, sheetDecision?: unknown
   ): Promise<JobRecord> {
-    this.assertWritable(context.user);
+    this.assertStatusManager(context);
     const existing = await this.requireEditableJob(context, jobId);
     const nextStatus = assertJobStatusTransition(existing.status, statusInput);
     const shared = existing.visibilityScope === "RECRUITMENT_TEAM";
     const activating = nextStatus === "ACTIVE";
     const approving = activating && shared && (!existing.approvedAt || existing.status === "DRAFT");
-    if (shared && !context.activeRequirementManager) {
-      throw new AppError("Management approval is required to change shared requirement status", 403);
-    }
     if ((draftEdits !== undefined || sheetDecision !== undefined) &&
         (!approving || existing.status !== "DRAFT" || existing.approvedAt || existing.approvedByUserId)) {
       throw new AppError("Only an unapproved shared draft can be edited during approval.", 409);
@@ -243,9 +241,6 @@ class JobService {
     }
     const edits = approvalEdits(draftEdits);
     const decision = approvalDecision(sheetDecision);
-    if (activating && (shared || existing.status === "DRAFT") && !context.activeRequirementManager) {
-      throw new AppError("Management approval is required", 403);
-    }
     const reason = String(reasonInput || "").trim().slice(0, 500) || null;
     if (STATUS_REASON_REQUIRED.has(nextStatus) && !reason) {
       throw new AppError(`A reason is required when changing a job to ${nextStatus.replace(/_/g, " ").toLowerCase()}`, 400);
@@ -457,6 +452,13 @@ class JobService {
       criteria,
       createdAt: pool.createdAt.toISOString()
     };
+  }
+
+  // Editing job details or owning a legacy job does not grant lifecycle control.
+  private assertStatusManager(context: AuthorizationContext): void {
+    if (!context.activeRequirementManager) {
+      throw new AppError("Only active management accounts can change requirement status.", 403);
+    }
   }
 
   private assertWritable(user: AuthUser): void {
