@@ -268,10 +268,12 @@ test("Sheets reconciliation preserves ownership, requires approval and never pub
     assert.deepEqual(after, { ...before, jdText:sheetJd, description:sheetJd, updatedAt:after.updatedAt, updatedByUserId:users[0].id });
     assert.ok(after.updatedAt > before.updatedAt);
     assert.equal(report.jobRevision, after.updatedAt.toISOString());
-    for (const reviewedRevision of [undefined, change.jobRevision]) {
+    for (const reviewedRevision of [undefined, "", change.jobRevision]) {
       const staleEdit = await updateJob(request(mgr, jobPath, { jdText:"Old editor", reviewedRevision }, "PATCH"), params);
       assert.equal(staleEdit.status, 409);
-      assert.match((await staleEdit.json()).error.message, /Reopen the latest draft/);
+      assert.match((await staleEdit.json()).error.message, reviewedRevision
+        ? /Reopen the latest draft/
+        : /latest ATS update.*copy any unsaved edits.*refresh once/i);
     }
     assert.deepEqual(await prisma.job.findUniqueOrThrow({ where: { id:saved.id } }), after);
     assert.equal((await activate(mgr, change.jobRevision)).status, 409);
@@ -344,6 +346,134 @@ test("Sheets reconciliation preserves ownership, requires approval and never pub
     await prisma.job.delete({ where: { id: draft.jobId! } });
     assert.equal((await reconcileSheet(reopened)).created, 0);
     assert.equal((await item("REQ-2")).issue, "ATS job removed");
+  });
+  await t.test("a manager can resolve one JD change, edit the draft and approve it atomically", async t => {
+    const keep = row("KEEP-JD", "Security Engineer");
+    const apply = row("APPLY-JD", "Network Engineer");
+    const incomplete = row("ADD-CLIENT", "Solutions Engineer");
+    incomplete[1] = "Unmatched client";
+    const refresh = (first = keep) => reconcileSheet([open, ...others, first, apply, incomplete]);
+    await refresh();
+    const submit = (token: string, id: string, fields: object) =>
+      approve(request(token, "/api/jobs/" + id + "/status", { status: "ACTIVE", ...fields }), { params: { id } });
+    const snapshot = async (id: string) => ({
+      job: await prisma.job.findUniqueOrThrow({ where: { id } }),
+      source: await prisma.requirementSheetSource.findUniqueOrThrow({ where: { jobId: id } }),
+      audits: await prisma.jobAudit.findMany({ where: { jobId: id }, orderBy: { id: "asc" } })
+    });
+    const reject = async (id: string, fields: object, statuses = [409], token = mgr) => {
+      const before = await snapshot(id);
+      const response = await submit(token, id, fields);
+      assert.ok(statuses.includes(response.status), response.status + " " + await response.text());
+      assert.deepEqual(await snapshot(id), before);
+    };
+    const edits = { title: "Reviewed engineer", jdText: "Manager approved job description", rateMax: 1750 };
+    const keepId = (await item(keep[0])).jobId!;
+    keep[16] = "First pending source version";
+    apply[16] = "Use this latest public sheet description";
+    await refresh();
+    const stale = await item(keep[0]);
+    keep[16] = "Latest internal notes, keep private";
+    await refresh();
+    const packet = async (reqId: string, choice: string) => {
+      const current = await item(reqId);
+      return { reviewedRevision: current.jobRevision, draftEdits: edits, sheetDecision: { revision: current.revision, choice } };
+    };
+
+    await t.test("rejects recruiters, missing decisions, stale revisions, forged ownership and invalid edits without partial writes", async () => {
+      const body = await packet(keep[0], "keep");
+      await reject(keepId, body, [403, 404], rec);
+      await reject(keepId, { ...body, reviewedRevision: undefined });
+      await reject(keepId, { ...body, reviewedRevision: "stale" });
+      await reject(keepId, { ...body, sheetDecision: undefined });
+      await reject(keepId, { ...body, sheetDecision: { choice: "keep", revision: stale.revision } });
+      await reject(keepId, await packet(keep[0], "invalid"), [400, 409]);
+      for (const bad of [{ ownerUserId: users[1].id }, { clientId: "unknown" }, { requiredSkills: [] }]) {
+        await reject(keepId, { ...body, draftEdits: { ...edits, ...bad } }, [400]);
+      }
+      assert.equal(await prisma.client.count({ where: { id: "unknown" } }), 0);
+    });
+
+    await t.test("neither choice bypasses held, mixed, malformed or stale sheet data", async () => {
+      for (const [index, value] of [[10, "On hold"], [14, "1900"], [16, "#REF!"], [16, ""]] as const) {
+        const invalid = [...keep];
+        invalid[index] = value;
+        await refresh(invalid);
+        for (const choice of ["keep", "apply-jd"]) await reject(keepId, await packet(keep[0], choice));
+      }
+      await refresh();
+      const body = await packet(keep[0], "apply-jd");
+      await prisma.runtimeState.update({ where: { key: "sheet-intake:status" }, data: { value: {
+        failed: false, checkedAt: new Date(Date.now() - 600_000).toISOString()
+      } } });
+      await reject(keepId, body);
+      await refresh();
+    });
+
+    await t.test("an approval audit failure rolls back the draft edit and source review too", async () => {
+      await prisma.$executeRawUnsafe(`CREATE TRIGGER reject_approval BEFORE INSERT ON JobAudit
+        WHEN NEW.action = 'APPROVED' BEGIN SELECT RAISE(ABORT, 'synthetic rollback'); END`);
+      try {
+        await reject(keepId, await packet(keep[0], "keep"), [500]);
+      } finally {
+        await prisma.$executeRawUnsafe("DROP TRIGGER reject_approval");
+      }
+    });
+
+    for (const [source, choice, action] of [
+      [keep, "keep", "SHEET_CHANGE_REVIEWED"], [apply, "apply-jd", "SHEET_JD_APPLIED"]
+    ] as const) {
+      await t.test("approves once with " + choice + " and preserves the chosen JD across another sync", async () => {
+        const id = (await item(source[0])).jobId!;
+        const body = await packet(source[0], choice);
+        const approved = await submit(mgr, id, body);
+        assert.equal(approved.status, 200, await approved.text());
+        const result = await snapshot(id);
+        const expected = choice === "keep" ? edits.jdText : source[16];
+        assert.equal(result.job.status, "ACTIVE");
+        assert.equal(result.job.approvedByUserId, users[0].id);
+        assert.ok(result.job.approvedAt);
+        assert.equal(result.job.ownerUserId, null);
+        assert.equal(result.job.assignedRecruiterId, null);
+        assert.equal(result.job.visibilityScope, "RECRUITMENT_TEAM");
+        assert.equal(result.job.title, edits.title);
+        assert.equal(result.job.jdText, expected);
+        assert.equal(result.job.description, expected);
+        assert.equal(result.job.maxBillingRate, edits.rateMax);
+        assert.equal(result.job.clientId, "client-a");
+        assert.equal(result.source.issue, "");
+        assert.deepEqual(result.source.original, source);
+        for (const event of [action, "UPDATED", "APPROVED"]) {
+          const audit = result.audits.filter(a => a.action === event);
+          assert.equal(audit.length, 1, event);
+          assert.equal(audit[0].actorId, users[0].id);
+        }
+        const visible = await getJob(request(rec, "/api/jobs/" + id), { params: { id } });
+        assert.equal(visible.status, 200);
+        const published = (await visible.json()).data;
+        assert.equal(published.job.jdText, expected);
+        assert.ok(!JSON.stringify(published).includes(keep[16]));
+        assert.ok(!JSON.stringify(published).includes(open[16]));
+        const retry = await submit(mgr, id, body);
+        assert.ok([200, 409].includes(retry.status));
+        await refresh();
+        assert.deepEqual(await snapshot(id), result);
+      });
+    }
+    await t.test("an incomplete draft requires a real client and can be completed during approval without a sheet decision", async () => {
+      const draft = await item(incomplete[0]);
+      const id = draft.jobId!;
+      const body = { reviewedRevision: draft.jobRevision, draftEdits: { title: "Complete requirement" } };
+      await reject(id, body, [400]);
+      const response = await submit(mgr, id, { ...body, draftEdits: { ...body.draftEdits, clientId: "client-a" } });
+      assert.equal(response.status, 200, await response.text());
+      const { job, audits } = await snapshot(id);
+      assert.equal(job.clientId, "client-a");
+      assert.equal(job.status, "ACTIVE");
+      assert.equal(job.title, body.draftEdits.title);
+      assert.equal(audits.filter(a => a.action === "APPROVED").length, 1);
+      assert.deepEqual(await prisma.candidate.findMany(), [candidate]);
+    });
   });
   await t.test("revoked managers lose access immediately and candidate records remain unchanged", async () => {
     await prisma.runtimeState.update({ where: { key: "app-state" }, data: { value: { users: [{ ...users[0], status: "Archived" }, users[1]] } } });

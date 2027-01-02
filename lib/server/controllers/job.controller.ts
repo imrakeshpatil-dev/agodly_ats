@@ -36,7 +36,8 @@ export const updateJob = async (req: Request, res: Response): Promise<void> => {
 export const changeJobStatus = async (req: Request, res: Response): Promise<void> => {
   const context = await contextFor(req);
   const body = bodyFor(req);
-  const job = await jobService.changeStatus(context, req.params.id, body.status, body.reason, body.reviewedRevision);
+  const job = await jobService.changeStatus(context, req.params.id, body.status, body.reason, body.reviewedRevision,
+    body.draftEdits, body.sheetDecision);
   res.status(200).json({ success: true, data: { job } });
 };
 

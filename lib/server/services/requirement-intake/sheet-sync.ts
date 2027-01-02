@@ -1,5 +1,6 @@
 import { sheetClientResolver } from "./sheet-client-links";
-import type { Job, Prisma, RequirementSheetSource } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
+import { changes, formulaError, recordSheetReview, reviewDetails, revised } from "./sheet-review";
 import { AppError } from "../../middleware/error.middleware";
 import { jobService, sheetStatusKey as statusKey } from "../job.service";
 import { normalizeJobInput } from "../job-domain";
@@ -10,37 +11,10 @@ import type { AuthUser } from "../auth.service";
 const normalize = (value: string) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
 const isOpen = (row: string[]) => ["open", "active"].includes(normalize(row[10]));
 const known = ["open","active","on hold","hold","paused","closed","filled","cancelled","canceled","archived","draft"];
-const revised = "Review sheet changes";
 const removed = "Missing from sheet";
 const duplicate = "Duplicate Req ID";
 const deleted = "ATS job removed";
 const inactive = "Inactive in sheet";
-const changes = (base: string[], row: string[]) => columns.flatMap((field,i) =>
-  base[i] !== row[i] ? [{ field, before: base[i], after: row[i] }] : []);
-
-const formulaError = (value: string) => /^#(?:REF!|VALUE!|N\/A|DIV\/0!|NAME\?|NUM!|ERROR!|NULL!|LOADING!)/i.test(value);
-
-type ReviewSource = RequirementSheetSource & {
-  job: Pick<Job, "status" | "visibilityScope" | "approvedAt" | "approvedByUserId" | "jdText" | "description"> | null;
-};
-
-// Derive both the preview and the permitted write from the saved revisions. Request
-// bodies carry version tokens only. Never trust a JD, status or diff from the browser.
-function reviewDetails(source: ReviewSource, poll: Prisma.JsonValue | undefined) {
-  const { job } = source;
-  const row = source.latest as string[];
-  const diffs = job && source.issue === revised ? changes(source.original as string[], row) : [];
-  const hasJdChange = diffs.some(c => c.field === columns[16]);
-  const status = poll as { checkedAt?: string; failed?: boolean } | undefined;
-  const age = Date.now() - Date.parse(status?.checkedAt || "");
-  const canApplyJd = hasJdChange && diffs.length === 1 && !!job && job.status === "DRAFT" &&
-    job.visibilityScope === "RECRUITMENT_TEAM" && !job.approvedAt && !job.approvedByUserId &&
-    source.imported && !!source.rowNumber && row[0] === source.reqId && isOpen(row) &&
-    !!row[16]?.trim() && row[16].length <= 20000 && !row.some(formulaError) &&
-    sheetsEnabled() && status?.failed === false && age >= 0 && age < 10 * 60_000;
-  return { changes: diffs, canApplyJd, atsJd: hasJdChange ? job?.jdText || job?.description || "" : undefined };
-}
-
 function toDate(raw: string) {
   if (!raw) return null;
   const match = raw.match(/^(\d{1,2}) ([A-Za-z]{3}) (\d{4})$/);
@@ -207,7 +181,6 @@ export async function acknowledgeSheet(user: AuthUser, input: Record<string, unk
         source.job.updatedAt.toISOString() !== input.jobRevision) throw new AppError("Refresh and review the latest revision.",409);
     const job = source.job;
     const latest = source.latest as string[];
-    const audit: Prisma.JsonObject = { reqId:source.reqId, fields:changes(source.original as string[],latest).map(c => c.field) };
     if (applyJd) {
       const poll = await tx.runtimeState.findUnique({ where: { key: statusKey } });
       if (!reviewDetails(source, poll?.value).canApplyJd) {
@@ -219,14 +192,7 @@ export async function acknowledgeSheet(user: AuthUser, input: Record<string, unk
         data: { jdText, description:jdText, updatedByUserId:user.id }
       });
       if (result.count !== 1) throw new AppError("The draft changed. Refresh and review again.",409);
-      audit.jdText = { from:job.jdText || job.description || "", to:jdText };
     }
-    const result = await tx.requirementSheetSource.updateMany({
-      where: { reqId: source.reqId, jobId:job.id, issue:revised, updatedAt:source.updatedAt },
-      data: { original:latest, issue:"" }
-    });
-    if (result.count !== 1) throw new AppError("The sheet changed. Refresh and review again.",409);
-    await tx.jobAudit.create({ data: { jobId:job.id, jobTitle:job.title, actorId:user.id, actorName:user.name,
-      action:applyJd ? "SHEET_JD_APPLIED" : "SHEET_CHANGE_REVIEWED", fromStatus:job.status, toStatus:job.status, changes:audit } });
+    await recordSheetReview(tx, source, job, user, applyJd);
   });
 }

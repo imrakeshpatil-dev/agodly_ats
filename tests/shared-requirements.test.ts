@@ -192,6 +192,27 @@ test("shared requirements protect approval, live state, candidate ownership and 
   } } });
   await candidateStoreService.permanentlyDeleteCandidate(first.candidateId);
   assert.equal(await prisma.requirementSubmission.count(), 0);
-  assert.equal(network.mock.callCount(), 0);
   await Promise.all(readers.map(reader => reader.cancel()));
+  await t.test("management can approve a recruiter draft with edits while keeping its original owner", async () => {
+    const draft = (await expectStatus(jobs.POST(req("rec-a", "/api/jobs", "POST",
+      { ...details, title: "Cloud Engineer" })), 201)).data.job;
+    const approveWithEdits = (actor: string, body: object) => status.POST(req(actor,
+      "/api/jobs/" + draft.id + "/status", "POST", { status: "ACTIVE", reviewedRevision: draft.updatedAt, ...body }),
+      { params: { id: draft.id } });
+    const edits = { draftEdits: { title: "Senior Cloud Engineer", requiredSkills: ["AWS", "Terraform"] } };
+    await expectStatus(approveWithEdits("rec-a", edits), 403);
+    await expectStatus(approveWithEdits("manager-b", { ...edits, reviewedRevision: "stale" }), 409);
+    const before = await prisma.job.findUniqueOrThrow({ where: { id: draft.id } });
+    assert.equal(before.status, "DRAFT");
+    assert.equal(before.title, draft.title);
+    const approved = (await expectStatus(approveWithEdits("manager-b", edits), 200)).data.job;
+    assert.equal(approved.title, edits.draftEdits.title);
+    assert.deepEqual(approved.requiredSkills, edits.draftEdits.requiredSkills);
+    assert.equal(approved.ownerUserId, "rec-a");
+    assert.equal(approved.approvedByUserId, "manager-b");
+    assert.ok(!approved.assignedRecruiterId);
+    assert.equal(approved.status, "ACTIVE");
+    assert.equal(await prisma.jobAudit.count({ where: { jobId: draft.id, action: "APPROVED" } }), 1);
+  });
+  assert.equal(network.mock.callCount(), 0);
 });

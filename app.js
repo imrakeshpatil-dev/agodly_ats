@@ -787,7 +787,16 @@ function onSectionClick(event) {
     return;
   }
   if (action === "approve-requirement") {
-    void changeJobStatusViaApi(actionNode.dataset.jobId, "ACTIVE");
+    const { jobId, choice, revision, jobRevision } = actionNode.dataset;
+    const decision = choice ? { choice, revision } : undefined;
+    if (actionNode.closest(".job-approval-editor")) {
+      if (jobId === ui.jobs.draft.id) void submitJobDraft("ACTIVE", decision);
+    } else {
+      const job = findById(state.jobs, jobId);
+      if (job && canApproveDraft(job) && job.updatedAt === jobRevision) {
+        void saveSharedJob(job, true, decision);
+      } else renderSection();
+    }
     return;
   }
   if (action === "missing-cv-refresh") return void loadMissingCVs();
@@ -1342,6 +1351,7 @@ function onSectionClick(event) {
   }
 
   if (action === "job-create-back") {
+    if (ui.jobs.draft.conflict) ui.jobs.draft.conflict = null;
     ui.jobs.createStep = Math.max(1, Number(ui.jobs.createStep || 1) - 1);
     renderSection();
     return;
@@ -1376,16 +1386,28 @@ function onSectionClick(event) {
     return;
   }
 
+  if (action === "resolve-draft-conflict") {
+    const draft = ui.jobs.draft;
+    if (draft.conflict) {
+      const { latest, edits, overlapping } = draft.conflict;
+      if (actionNode.dataset.choice === "latest") overlapping.forEach(key => delete edits[key]);
+      adoptUpdatedDraft(latest, edits);
+      renderSection();
+    }
+    return;
+  }
   if (action === "save-job-draft") {
     void submitJobDraft("DRAFT");
     return;
   }
 
   if (action === "edit-job") {
+    if (ui.jobs.pendingJob) return;
     const jobId = actionNode.dataset.jobId;
     const job = findById(state.jobs, jobId);
     if (!job) return;
     ui.jobs.draft = createJobDraft(job);
+    ui.jobs.draft.original = job;
     ui.jobs.mode = "create";
     ui.jobs.createStep = 2;
     if (ui.activeSection === "jobs") renderSection();
@@ -1857,6 +1879,8 @@ function onSectionChange(event) {
 
   if (event.target.matches("[data-action='job-client']")) {
     ui.jobs.draft.clientId = event.target.value;
+    ui.jobs.draft.saveError = "";
+    if (ui.jobs.createStep === 3) renderSection();
     return;
   }
 
@@ -5043,20 +5067,83 @@ function sheetDifferences(item, disabled) {
   </div>`;
 }
 
+function canApproveDraft(job) {
+  return Boolean(job?.id && isSharedRequirement(job) && normalizeJobStatus(job.status) === "DRAFT" &&
+    !job.approvedAt && canManageRequirements());
+}
+
+function approvalButton(job, label, choice = "", item = null, disabled = false) {
+  const busy = ui.jobs.pendingJob === job.id;
+  return `<button type="button" class="tool-btn ${choice === "apply-jd" ? "" : "primary"}" data-action="approve-requirement"
+    data-job-id="${escapeHtml(job.id)}" data-job-revision="${escapeHtml(job.updatedAt)}"
+    ${choice ? `data-choice="${choice}" data-revision="${escapeHtml(item.revision)}"` : ""}
+    ${disabled || busy ? "disabled" : ""}>${busy ? "Working…" : label}</button>`;
+}
+
+function canChooseJd(item, view) {
+  return item?.canApplyJd && !sheetNeedsSync(view);
+}
+
+function jdApprovalOptions(job, item, disabled = false) {
+  const sheetText = item.changes[0].after;
+  const copy = (label, value, action) => `<div><b>${label}</b><p data-scroll-preserve>${escapeHtml(value || "No JD supplied")}</p>${action}</div>`;
+  return `<div class="jd-approval">
+    <p class="panel-subtitle">Choose which JD to share with all active recruiters. Check the sheet for internal notes.</p>
+    <div class="sheet-values">
+      ${copy("ATS draft", job.jdText, approvalButton(job, "Approve with ATS JD", "keep", item, disabled))}
+      ${copy("Google Sheets · JD / notes", sheetText, approvalButton(job, "Approve with sheet JD", "apply-jd", item, disabled))}
+    </div>
+  </div>`;
+}
+
 function requirementApprovalButton(job, view, item) {
   const block = sheetApprovalBlock(item, view);
-  const checking = view && !view.data && !view.error;
+  if (view && !view.data && !view.error) return '<button class="tool-btn" disabled>Checking…</button>';
   const inspect = block && item.changes.length && !sheetNeedsSync(view);
-  const action = inspect ? "inspect-sheet-change" : block ? "sheet-sync" : "approve-requirement";
-  const label = checking ? "Checking…" : inspect ? (view.selected === job.id ? "Hide changes" : "Review changes")
-    : block ? "Sync now" : "Approve and activate";
-  return `<button type="button" class="tool-btn primary" data-action="${action}" data-job-id="${escapeHtml(job.id)}"
-    ${inspect ? 'aria-expanded="' + (view.selected === job.id) + '"' : ""} ${checking || (item && view.loading) ? "disabled" : ""}>${label}</button>`;
+  if (!block) {
+    if (!getJobPublishReadiness(job).ready) return "";
+    return approvalButton(job, "Approve and activate", "", null, item && view.loading);
+  }
+  const label = inspect ? (view.selected === job.id ? "Hide changes" : "Review changes") : "Sync now";
+  return `<button type="button" class="tool-btn" data-action="${inspect ? "inspect-sheet-change" : "sheet-sync"}" data-job-id="${escapeHtml(job.id)}"
+    ${inspect ? 'aria-expanded="' + (view.selected === job.id) + '"' : ""} ${view.loading ? "disabled" : ""}>${label}</button>`;
+}
+
+function approvalSummary(job) {
+  const details = [job.jobType, job.workMode, (job.requiredSkills || []).join(", "), formatJobCommercials(job)].filter(Boolean);
+  return `<p class="panel-subtitle">${escapeHtml(details.join(" · "))}</p>
+    ${job.jdText ? `<details class="approval-preview"><summary>View JD</summary><p data-scroll-preserve>${escapeHtml(job.jdText)}</p></details>` : ""}`;
+}
+
+function renderApprovalReview(draft, readiness) {
+  const view = requirementReviewState();
+  const item = view?.data?.items.find(row => row.jobId === draft.id);
+  const block = sheetApprovalBlock(item, view);
+  const choosing = canChooseJd(item, view);
+  const checking = view && !view.data && !view.error;
+  const ready = readiness.ready && !checking && (!block || choosing);
+  const heading = checking ? "Checking requirement…" : !readiness.ready ? "Complete these essentials before publishing"
+    : choosing ? "Choose the JD to approve" : block || "Ready for approval";
+  return `<section class="panel job-publish-readiness job-approval-editor ${ready ? "is-ready" : "has-gaps"}">
+    <h3 class="jobs-block-title">${draft.conflict ? "Resolve conflicting edits" : escapeHtml(heading)}</h3>
+    ${readiness.missing.length ? `<p class="panel-subtitle">Missing · ${escapeHtml(readiness.missing.join(", "))}</p>` : ""}
+    ${draft.conflict ? renderDraftConflict(draft) : ""}
+    ${draft.conflict ? "" : choosing ? jdApprovalOptions(draft, item, !ready || view.loading)
+      : `${approvalSummary(draft)}
+        ${ready && !draft.conflict ? approvalButton(draft, "Save and approve", "", null, item && view.loading) : ""}`}
+    ${block && !choosing ? (sheetNeedsSync(view)
+      ? '<button class="tool-btn" data-action="sheet-sync" type="button">Sync now</button>'
+      : '<p class="panel-subtitle">Save your draft and check the flagged row in Jobs → Requirements intake before approval.</p>') : ""}
+  </section>`;
 }
 
 function showSheetReview(jobId) {
   const view = ui.jobs.sheetReview;
   if (!view || !canManageRequirements()) return;
+  if (canChooseJd(view.data?.items.find(row => row.jobId === jobId), view)) {
+    document.querySelector(".shared-requirements [data-choice][data-job-id=" + CSS.escape(jobId) + "]")?.closest("li")?.scrollIntoView({ block: "center" });
+    return;
+  }
   view.selected = view.selected === jobId ? "" : jobId;
   renderSection();
   if (!view.selected) return;
@@ -5152,7 +5239,8 @@ async function refreshRequirementSheet(body) {
   } finally {
     view.checked = Date.now();
     view.loading = false;
-    if (current() && (ui.activeSection === "dashboard" || (ui.activeSection === "jobs" && ui.jobs.mode === "list"))) {
+    if (current() && (ui.activeSection === "dashboard" || (ui.activeSection === "jobs" &&
+        (ui.jobs.mode === "list" || ui.jobs.createStep === 3)))) {
       render({ preserveScroll: true });
     }
   }
@@ -5170,6 +5258,7 @@ function renderSharedRequirements() {
   const sources = new Map((view?.data?.items || []).filter(item => item.jobId).map(item => [item.jobId, item]));
   return `<section class="panel shared-requirements">
     <h2 class="panel-title">Shared requirements</h2>
+    ${ui.jobs.approvalNotice ? `<p class="sheet-feedback" role="${ui.jobs.approvalNotice.error ? "alert" : "status"}">${escapeHtml(ui.jobs.approvalNotice.text)}</p>` : ""}
     ${view?.error ? `<p role="alert">${escapeHtml(view.error)} <button type="button" class="tool-btn" data-action="sheet-retry">Refresh review</button></p>` : ""}
     ${ui.activeSection === "jobs" && canManageRequirements() && ui.titanIntakeEnabled ? '<button class="tool-btn" type="button" data-action="open-titan-intake-review">Review Titan intake</button>' : ""}
     <p class="panel-subtitle">${liveJobs.length} open · ${drafts.length ? drafts.length + " awaiting approval · " : ""}${ui.requirementsLiveStatus}</p>
@@ -5180,17 +5269,22 @@ function renderSharedRequirements() {
       const draft = normalizeJobStatus(job.status) === "DRAFT";
       const item = draft && sources.get(job.id);
       const block = sheetApprovalBlock(item, view);
-      const inspecting = block && item.changes.length && !sheetNeedsSync(view) && view.selected === job.id;
+      const choosing = draft && canChooseJd(item, view);
+      const inspecting = !choosing && block && item.changes.length && !sheetNeedsSync(view) && view.selected === job.id;
+      const missing = draft ? getJobPublishReadiness(job).missing : [];
       const saved = item && !block && view.notice?.id === item.id;
       return `<li><div><strong>${escapeHtml(job.title)}</strong>
         <div class="panel-subtitle">${item ? escapeHtml(item.id) + " · " : ""}${escapeHtml(findById(state.clients, job.clientId)?.name || "No client")} · ${escapeHtml(displayJobStatus(job.status))}${submitted ? " · " + submissionLabel + " " + submitted : ""}</div>
         ${block ? `<p class="review-block">${escapeHtml(block)}${!item.changes.length && item.row ? ` · <a target="_blank" rel="noopener noreferrer" href="${escapeHtml(view.data.url + "&range=B" + item.row + ":R" + item.row)}">Open row ↗</a>` : ""}</p>` : ""}
+        ${draft && !choosing ? approvalSummary(job) : ""}
+        ${missing.length ? `<p class="review-block">Missing · ${escapeHtml(missing.join(", "))}</p>` : ""}
         ${saved ? `<p role="status" class="sheet-feedback">${escapeHtml(view.notice.message)}</p>` : ""}
         </div>
         <div class="table-actions">
-          ${draft ? `<button class="tool-btn" type="button" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Review draft</button>${requirementApprovalButton(job, view, item)}` : ""}
+          ${draft ? `<button class="tool-btn" type="button" data-action="edit-job" data-job-id="${escapeHtml(job.id)}">Review draft</button>${choosing ? "" : requirementApprovalButton(job, view, item)}` : ""}
           ${canRecordRequirementSubmission() && isSharedRequirementOpen(job) ? `<button class="tool-btn" data-action="open-requirement-submit" data-job-id="${escapeHtml(job.id)}">Record submission</button>` : ""}
         </div>
+        ${choosing ? jdApprovalOptions(job, item, view.loading || missing.length > 0) : ""}
         ${inspecting ? `<div class="sheet-inline-review" id="activeSheetReview" role="region" aria-label="Review changes for ${escapeHtml(item.id)}" tabindex="-1">
           <a target="_blank" rel="noopener noreferrer" href="${escapeHtml(view.data.url + "&range=B" + item.row + ":R" + item.row)}">Open ${escapeHtml(item.id)} in Sheets ↗</a>
           ${sheetDifferences(item, view.loading)}
@@ -5264,6 +5358,8 @@ function clearRequirementHistory() {
   ui.jobs.createStep = 1;
   ui.jobs.draft = createJobDraft();
   ui.jobs.sheetReview = null;
+  ui.jobs.approvalNotice = null;
+  ui.jobs.pendingJob = "";
   ui.jobs.auditJobId = "";
   ui.jobs.auditEntries = [];
   ui.jobs.auditSources = [];
@@ -6268,6 +6364,7 @@ function renderCreateJobSection() {
 
 function renderJobCreationProgress(step) {
   const steps = ["Paste JD", "Review details", "Save for approval"];
+  if (canApproveDraft(ui.jobs.draft.original)) steps[2] = "Approve";
   return `
     <ol class="job-create-progress" aria-label="Job creation progress">
       ${steps.map((label, index) => {
@@ -6331,7 +6428,7 @@ function renderJobAssignmentStep(draft, { canCreateClient, canSetOrganizationVis
   return `
     <section class="panel jobs-assignment-panel">
       <p class="jobs-eyebrow">Step 3 · Route &amp; publish</p>
-      <h3 class="jobs-block-title">${shared ? "Review and save the requirement" : "Review job ownership"}</h3>
+      <h3 class="jobs-block-title">${canApproveDraft(draft.original) ? escapeHtml(draft.title) : shared ? "Review and save the requirement" : "Review job ownership"}</h3>
       <p class="panel-subtitle">${shared ? "Management approval activates the requirement for all active recruiters." : "Choose the recruiter and visibility for this legacy job."}</p>
       <div class="job-form-grid">
         <div class="dialog-field">
@@ -6339,7 +6436,7 @@ function renderJobAssignmentStep(draft, { canCreateClient, canSetOrganizationVis
             <span>Client *</span>
             ${canCreateClient ? '<button class="jobs-link-btn" type="button" data-action="create-client-inline">Create New Client</button>' : ""}
           </div>
-          <select data-action="job-client">
+          <select data-action="job-client" ${draft.conflict || ui.jobs.pendingJob ? "disabled" : ""}>
             <option value="">Select client</option>
             ${state.clients.map((client) => `<option value="${escapeHtml(client.id)}" ${draft.clientId === client.id ? "selected" : ""}>${escapeHtml(client.name)}</option>`).join("")}
           </select>
@@ -6366,7 +6463,7 @@ function renderJobAssignmentStep(draft, { canCreateClient, canSetOrganizationVis
         `}
       </div>
     </section>
-    ${renderJobPublishReadiness(readiness)}
+    ${canApproveDraft(draft.original) ? renderApprovalReview(draft, readiness) : renderJobPublishReadiness(readiness)}
   `;
 }
 
@@ -6403,7 +6500,7 @@ function renderJobPublishReadiness(readiness) {
     <section class="panel job-publish-readiness ${readiness.ready ? "is-ready" : "has-gaps"}">
       <div>
         <p class="jobs-eyebrow">Publish readiness</p>
-        <h3 class="jobs-block-title">${readiness.ready ? "Ready to publish" : "Complete the essentials before publishing"}</h3>
+        <h3 class="jobs-block-title">${readiness.ready ? "Ready to publish" : "Complete these essentials before publishing"}</h3>
       </div>
       ${readiness.missing.length ? `<ul>${readiness.missing.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : ""}
       ${readiness.recommendations.length ? `<p class="panel-subtitle">${escapeHtml(readiness.recommendations.join(" "))}</p>` : ""}
@@ -6418,8 +6515,11 @@ function renderJobCreateFooter(step, draft) {
   if (step === 2) {
     return `<section class="jobs-footer-actions"><button class="tool-btn" type="button" data-action="job-create-back">Back</button><div class="jobs-footer-right"><button class="tool-btn jobs-publish-btn" type="button" data-action="job-create-next" data-step="2">Review requirement</button></div></section>`;
   }
-  return `<section class="jobs-footer-actions"><button class="tool-btn" type="button" data-action="job-create-back">Back</button>
-    <button class="tool-btn jobs-publish-btn" type="button" data-action="save-job-draft" ${ui.jobs.isSaving ? "disabled" : ""}>${ui.jobs.isSaving ? "Saving…" : draft.id ? "Save changes" : "Save for management review"}</button></section>`;
+  const approval = canApproveDraft(draft.original);
+  const busy = ui.jobs.isSaving || Boolean(draft.id && ui.jobs.pendingJob === draft.id);
+  return `${draft.saveError ? `<p class="job-save-error" role="alert">${escapeHtml(draft.saveError)}</p>` : ""}
+    <section class="jobs-footer-actions"><button class="tool-btn" type="button" data-action="job-create-back" ${busy ? "disabled" : ""}>Back</button>
+    <button class="tool-btn ${approval ? "" : "jobs-publish-btn"}" type="button" data-action="save-job-draft" ${busy || draft.conflict ? "disabled" : ""}>${busy ? "Saving…" : approval ? "Save draft" : draft.id ? "Save changes" : "Save for management review"}</button></section>`;
 }
 
 function renderAiMatchSection() {
@@ -13298,6 +13398,7 @@ function createJobDraft(initial = {}) {
   return {
     id: source.id ? String(source.id) : "",
     updatedAt: String(source.updatedAt || ""),
+    original: source.original,
     jdText: String(source.jdText || ""),
     title: String(source.title || ""),
     clientId: String(source.clientId || ""),
@@ -13552,39 +13653,20 @@ function extractPreferredSkillsFromJd(jdText, requiredSkills) {
   return preferredTerms.filter((item) => !requiredSet.has(String(item).toLowerCase()));
 }
 
-async function submitJobDraft(targetStatus) {
-  if (ui.jobs.isSaving) return;
-  const draft = ui.jobs.draft;
+function jobEditorFields(draft) {
   const title = String(draft.title || "").trim();
   const openings = Number(draft.openings || 1);
   const clientId = String(draft.clientId || "");
-  const assignedRecruiterId = getDraftAssignedRecruiterId(draft);
-  if (!title) {
-    alert("Job title is required.");
-    return;
-  }
-  const readiness = getJobPublishReadiness(draft, assignedRecruiterId);
-  if (targetStatus === "ACTIVE" && !readiness.ready) {
-    ui.jobs.createStep = 3;
-    renderSection();
-    alert(`Complete these essentials before publishing: ${readiness.missing.join(", ")}.`);
-    return;
-  }
-
   const jobType = normalizeJobType(draft.jobType);
   const isFte = jobType === "FTE";
-  const body = {
+  return {
     title,
     jdText: String(draft.jdText || "").trim(),
-    ...(draft.id && isSharedRequirement(draft) ? { reviewedRevision: draft.updatedAt } : {}),
     clientId,
     locations: uniqueStringsLocal(draft.locations || []),
     location: uniqueStringsLocal(draft.locations || []).join(", "),
     workMode: String(draft.workMode || "Hybrid"),
     jobType,
-    status: draft.id
-      ? normalizeJobStatus(findById(state.jobs, draft.id)?.status)
-      : normalizeJobStatus(targetStatus),
     openings: Number.isFinite(openings) && openings > 0 ? openings : 1,
     expMin: draft.expMin === "" ? "" : Number(draft.expMin),
     expMax: draft.expMax === "" ? "" : Number(draft.expMax),
@@ -13605,11 +13687,154 @@ async function submitJobDraft(targetStatus) {
     supportedTimeZones: uniqueStringsLocal(draft.supportedTimeZones || []),
     workingHours: String(draft.workingHours || ""),
     minTimeZoneOverlap: draft.minTimeZoneOverlap === "" ? null : Number(draft.minTimeZoneOverlap),
-    priority: String(draft.priority || "NORMAL"),
-    visibilityScope: draft.visibilityScope,
-    assignedRecruiterId
+    priority: String(draft.priority || "NORMAL")
   };
+}
 
+// Only submit fields the manager changed. Defaults displayed by an input must
+// never silently replace the source data or another manager's edits.
+function changedJobFields(before, after) {
+  return Object.fromEntries(Object.entries(after).filter(([key, value]) =>
+    JSON.stringify(before[key]) !== JSON.stringify(value)));
+}
+
+function adoptUpdatedDraft(latest, edits) {
+  const next = createJobDraft({ ...latest, ...edits });
+  next.original = latest;
+  next.saveError = "The saved draft changed. Your edits are here. Check the updated details before continuing.";
+  ui.jobs.draft = next;
+}
+
+function renderDraftConflict(draft) {
+  const { latest, overlapping } = draft.conflict;
+  const stored = jobEditorFields(createJobDraft(latest));
+  const local = jobEditorFields(draft);
+  const describe = (key, value) => {
+    if (key === "clientId") return findById(state.clients, value)?.name || "Unassigned";
+    return Array.isArray(value) ? value.join(", ") : String(value ?? "");
+  };
+  return `<div class="draft-conflict" role="alert"><strong>Another edit affects the same fields. Which values should we use?</strong>
+    ${overlapping.filter(key => key !== "location").map(key => `
+      <div class="sheet-values">${[["Your edit", local], ["Saved version", stored]].map(([label, data]) =>
+        `<div><b>${label} · ${escapeHtml(key === "jdText" ? "JD" : toTitleCase(key.replace(/([A-Z])/g," $1")))}</b>
+        <p data-scroll-preserve>${escapeHtml(describe(key, data[key]) || "Blank")}</p></div>`).join("")}</div>`).join("")}
+    <div class="table-actions">
+      <button class="tool-btn" type="button" data-action="resolve-draft-conflict" data-choice="mine">Keep my edits</button>
+      <button class="tool-btn" type="button" data-action="resolve-draft-conflict" data-choice="latest">Use saved values</button>
+    </div></div>`;
+}
+
+async function saveSharedJob(original, approve, decision, draft = null) {
+  if (ui.jobs.pendingJob || !canApproveDraft(original)) return;
+  const token = auth.token;
+  const current = () => token === auth.token && (!draft || ui.jobs.draft === draft);
+  const id = original.id;
+  const before = jobEditorFields(createJobDraft(original));
+  const edits = draft ? changedJobFields(before, jobEditorFields(draft)) : {};
+  ui.jobs.pendingJob = id;
+  ui.jobs.approvalNotice = null;
+  if (draft) draft.saveError = "";
+  renderSection();
+  try {
+    const write = reviewedRevision => approve
+      ? jobsApiRequest(API_ROUTES.jobStatus(id), { method: "POST", body: {
+          status: "ACTIVE", reviewedRevision, sheetDecision: decision,
+          draftEdits: Object.keys(edits).length ? edits : undefined
+        } })
+      : jobsApiRequest(API_ROUTES.job(id), { method: "PATCH", body: { ...edits, reviewedRevision } });
+    let result;
+    try {
+      result = await write(original.updatedAt);
+    } catch (error) {
+      if (!current() || error.status !== 409) throw error;
+      const latest = (await jobsApiRequest(API_ROUTES.job(id))).data.job;
+      if (!current()) return;
+      replaceJobInState(latest);
+      if (ui.jobs.sheetReview) await refreshRequirementSheet();
+      if (!current()) return;
+      if (!canApproveDraft(latest)) {
+        if (!draft && isSharedRequirementOpen(latest)) {
+          ui.jobs.approvalNotice = { text: latest.title + " is already active." };
+          return;
+        }
+        throw new Error("This requirement is no longer a pending draft. Your changes have not been applied.");
+      }
+      const refreshed = jobEditorFields(createJobDraft(latest));
+      const changed = changedJobFields(before, refreshed);
+      const overlapping = Object.keys(changed).filter(key => Object.hasOwn(edits, key) &&
+        JSON.stringify(refreshed[key]) !== JSON.stringify(edits[key]));
+      const source = ui.jobs.sheetReview?.data?.items.find(item => item.jobId === id);
+      const sourceChanged = decision ? !source?.canApplyJd || source.revision !== decision.revision : !!sheetApprovalBlock(source, ui.jobs.sheetReview);
+      if (draft && overlapping.length) {
+        draft.conflict = { latest, edits, overlapping };
+        return;
+      }
+      if (approve && (Object.keys(changed).length || original.targetClosureAt !== latest.targetClosureAt || sourceChanged)) {
+        if (draft) adoptUpdatedDraft(latest, edits);
+        else ui.jobs.approvalNotice = { text: latest.title + " changed. Check the updated details below." };
+        return;
+      }
+      // Retry once when only the version changed or when saving disjoint
+      // draft fields. Never publish unseen content or switch a JD decision.
+      if (original.updatedAt === latest.updatedAt) throw error;
+      result = await write(latest.updatedAt);
+    }
+    if (!current()) return;
+    const job = result?.data?.job;
+    if (!job || (approve && !isSharedRequirementOpen(job))) throw new Error("Could not verify the saved requirement. Check its status.");
+    replaceJobInState(job);
+    requirementSnapshotVersion++;
+    if (ui.jobs.sheetReview) {
+      ui.jobs.sheetReview.checked = 0;
+      ui.jobs.sheetReview.notice = null;
+      ui.jobs.sheetReview.selected = "";
+    }
+    if (draft) {
+      ui.jobs.mode = "list";
+      ui.jobs.draft = createJobDraft();
+    }
+    ui.jobs.approvalNotice = { text: job.title + (approve ? " is active for all recruiters." : " saved as a draft.") };
+    invalidateJobInsights();
+    saveState(state);
+  } catch (error) {
+    if (!current()) return;
+    const text = error instanceof Error ? error.message : "Unable to save this requirement. Try again.";
+    if (draft) draft.saveError = text;
+    else ui.jobs.approvalNotice = { text, error: true };
+  } finally {
+    if (token === auth.token) {
+      ui.jobs.pendingJob = "";
+      renderSection();
+      if (draft && ui.jobs.mode === "list" && ui.activeSection === "jobs") {
+        document.querySelector(".shared-requirements")?.scrollIntoView({ block: "start" });
+      }
+    }
+  }
+}
+
+async function submitJobDraft(targetStatus, decision) {
+  if (ui.jobs.isSaving || ui.jobs.pendingJob) return;
+  const draft = ui.jobs.draft;
+  if (draft.conflict) return;
+  const fields = jobEditorFields(draft);
+  if (!fields.title) {
+    draft.saveError = "Add a job title in Review details.";
+    renderSection();
+    return;
+  }
+  if (canApproveDraft(draft.original)) {
+    if (targetStatus === "ACTIVE" && !getJobPublishReadiness(draft).ready) return;
+    return saveSharedJob(draft.original, targetStatus === "ACTIVE", decision, draft);
+  }
+  if (targetStatus === "ACTIVE") return;
+  const body = {
+    ...fields,
+    ...(draft.id && isSharedRequirement(draft) ? { reviewedRevision: draft.updatedAt } : {}),
+    status: draft.id ? normalizeJobStatus(findById(state.jobs, draft.id)?.status) : "DRAFT",
+    visibilityScope: draft.visibilityScope,
+    assignedRecruiterId: getDraftAssignedRecruiterId(draft)
+  };
+  draft.saveError = "";
   ui.jobs.isSaving = true;
   renderSection();
   try {
@@ -13619,6 +13844,7 @@ async function submitJobDraft(targetStatus) {
       body
     });
     if (ui.jobs.draft !== draft) return;
+    ui.jobs.approvalNotice = null;
     const job = payload?.data?.job;
     if (!job) throw new Error("The Jobs API did not return the saved job.");
     replaceJobInState(job);
@@ -13629,7 +13855,7 @@ async function submitJobDraft(targetStatus) {
     invalidateJobInsights();
     saveState(state);
   } catch (error) {
-    alert(error instanceof Error ? error.message : "Unable to save the job.");
+    draft.saveError = error instanceof Error ? error.message : "Unable to save the job.";
   } finally {
     ui.jobs.isSaving = false;
     renderSection();
@@ -13685,18 +13911,7 @@ async function changeJobStatusViaApi(jobId, status) {
   const job = findById(state.jobs, jobId);
   if (!job || normalizeJobStatus(job.status) === normalizeJobStatus(status)) return;
   if (isSharedRequirement(job) && normalizeJobStatus(job.status) === "DRAFT" && normalizeJobStatus(status) === "ACTIVE") {
-    const view = ui.jobs.sheetReview;
-    const item = view?.data?.items.find(row => row.jobId === jobId);
-    if (sheetApprovalBlock(item, view)) {
-      if (item.changes.length && !sheetNeedsSync(view)) {
-        view.selected = "";
-        showSheetReview(jobId);
-      } else void refreshRequirementSheet({ action: "sync" });
-      return;
-    }
-    const client = findById(state.clients, job.clientId)?.name || "No client selected";
-    const summary = [job.title, client, (job.requiredSkills || []).join(", "), formatJobCommercials(job), job.jdText || job.description].filter(Boolean).join("\n");
-    if (!window.confirm("Approve this requirement for all active recruiters?\n\n" + summary)) return;
+    return saveSharedJob(job, true);
   }
   const needsReason = ["PAUSED", "ON_HOLD", "CLOSED", "CANCELLED", "ARCHIVED"].includes(normalizeJobStatus(status));
   const reason = needsReason ? prompt(`Reason for changing this job to ${displayJobStatus(status)}:`) : "";
@@ -13754,6 +13969,7 @@ async function duplicateJobViaApi(jobId) {
     const payload = await jobsApiRequest(API_ROUTES.jobDuplicate(jobId), { method: "POST", body: {} });
     replaceJobInState(payload.data.job);
     ui.jobs.draft = createJobDraft(payload.data.job);
+    ui.jobs.draft.original = payload.data.job;
     ui.jobs.mode = "create";
     ui.jobs.createStep = 2;
     invalidateJobInsights();

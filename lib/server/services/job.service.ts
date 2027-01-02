@@ -17,23 +17,25 @@ import {
   type JobStatus
 } from "./job-domain";
 import { prisma } from "./prisma.service";
-import { sheetsEnabled } from "./requirement-intake/sheet-reader";
+import { freshSheetPoll, recordSheetReview, reviewDetails, revised } from "./requirement-intake/sheet-review";
 
 type JobRecord = Record<string, unknown>;
 
 export const sheetStatusKey = "sheet-intake:status";
-const MAX_SHEET_AGE_MS = 10 * 60_000;
+const missingRevision = "This tab needs the latest ATS update. Copy any unsaved edits, then refresh once.";
+
+const editAliases = [
+  ["minExperience", "expMin"], ["maxExperience", "expMax"],
+  ["minBillingRate", "rateMin"], ["maxBillingRate", "rateMax"],
+  ["minCtcLpa", "ctcMin"], ["maxCtcLpa", "ctcMax"],
+  ["compensationUndisclosed", "ctcNotDisclosed"]
+] as const;
 
 // The editor sends short field names. Apply an explicit edit (including a clear)
 // to both representations before merging with the existing stored values.
 const mergeJobEdits = (current: JobRecord, input: JobRecord): JobRecord => {
   const merged = { ...current, ...input };
-  for (const [key, alias] of [
-    ["minExperience", "expMin"], ["maxExperience", "expMax"],
-    ["minBillingRate", "rateMin"], ["maxBillingRate", "rateMax"],
-    ["minCtcLpa", "ctcMin"], ["maxCtcLpa", "ctcMax"],
-    ["compensationUndisclosed", "ctcNotDisclosed"]
-  ]) {
+  for (const [key, alias] of editAliases) {
     if (input[key] !== undefined || input[alias] !== undefined) {
       merged[key] = merged[alias] = input[key] !== undefined ? input[key] : input[alias];
     }
@@ -41,6 +43,44 @@ const mergeJobEdits = (current: JobRecord, input: JobRecord): JobRecord => {
   if (input.jdText !== undefined) merged.description = input.jdText;
   return merged;
 };
+
+// Approval may carry the fields from the draft form, never ownership, access,
+// status or audit fields. Map aliases before selecting normalized values to write.
+const editStrings = new Set(["title", "jdText", "clientId", "location", "workMode", "jobType", "currency",
+  "billingRateType", "remoteScope", "country", "state", "city", "primaryTimeZone", "workingHours", "priority"]);
+const editLists = new Set(["locations", "requiredSkills", "preferredSkills", "supportedTimeZones"]);
+const editNumbers = new Set(["openings", "minTimeZoneOverlap", "minExperience", "maxExperience", "minCtcLpa",
+  "maxCtcLpa", "minBillingRate", "maxBillingRate"]);
+const isRecord = (value: unknown): value is JobRecord => !!value && typeof value === "object" && !Array.isArray(value);
+
+function approvalEdits(input: unknown): JobRecord {
+  if (input === undefined) return {};
+  if (!isRecord(input)) throw new AppError("Invalid draft edits.", 400);
+  const edits: JobRecord = {};
+  for (const [field, value] of Object.entries(input)) {
+    const key = editAliases.find(([, alias]) => alias === field)?.[0] ?? field;
+    const valid = editStrings.has(key) ? typeof value === "string" || value === null
+      : editLists.has(key) ? Array.isArray(value) && value.every(item => typeof item === "string")
+      : editNumbers.has(key) ? typeof value === "string" || typeof value === "number" || value === null
+      : key === "compensationUndisclosed" && typeof value === "boolean";
+    if (!valid || Object.hasOwn(edits, key)) throw new AppError("Invalid or unsupported field in draft edits.", 400);
+    edits[key] = value;
+  }
+  if ("location" in edits || "locations" in edits) {
+    edits.locations ??= edits.location || [];
+    edits.location ??= "";
+  }
+  return edits;
+}
+
+function approvalDecision(input: unknown) {
+  if (input === undefined) return;
+  if (!isRecord(input) || Object.keys(input).length !== 2 || typeof input.revision !== "string" ||
+      !input.revision || (input.choice !== "keep" && input.choice !== "apply-jd")) {
+    throw new AppError("Review the latest Google Sheets changes and choose which JD to approve.", 409);
+  }
+  return { revision: input.revision, applyJd: input.choice === "apply-jd" };
+}
 
 const STATUS_REASON_REQUIRED = new Set<JobStatus>(["PAUSED", "ON_HOLD", "CLOSED", "CANCELLED", "ARCHIVED"]);
 
@@ -146,6 +186,7 @@ class JobService {
     // A manager may have applied a newer sheet JD while this editor was open.
     if (shared && input.reviewedRevision !== existing.updatedAt.toISOString() &&
         await prisma.requirementSheetSource.findUnique({ where: { jobId }, select: { reqId: true } })) {
+      if (!String(input.reviewedRevision || "").trim()) throw new AppError(missingRevision, 409);
       throw new AppError("This requirement changed. Reopen the latest draft and review its JD before saving.", 409);
     }
     if (input.visibilityScope === "RECRUITMENT_TEAM" && !shared) {
@@ -178,27 +219,32 @@ class JobService {
     return serializeJob(job);
   }
 
-  async changeStatus(context: AuthorizationContext, jobId: string, statusInput: unknown, reasonInput: unknown, reviewedRevision?: unknown): Promise<JobRecord> {
+  async changeStatus(
+    context: AuthorizationContext, jobId: string, statusInput: unknown, reasonInput: unknown,
+    reviewedRevision?: unknown, draftEdits?: unknown, sheetDecision?: unknown
+  ): Promise<JobRecord> {
     this.assertWritable(context.user);
     const existing = await this.requireEditableJob(context, jobId);
     const nextStatus = assertJobStatusTransition(existing.status, statusInput);
-    if (nextStatus === existing.status) return serializeJob(existing);
     const shared = existing.visibilityScope === "RECRUITMENT_TEAM";
     const activating = nextStatus === "ACTIVE";
     const approving = activating && shared && (!existing.approvedAt || existing.status === "DRAFT");
     if (shared && !context.activeRequirementManager) {
       throw new AppError("Management approval is required to change shared requirement status", 403);
     }
+    if ((draftEdits !== undefined || sheetDecision !== undefined) &&
+        (!approving || existing.status !== "DRAFT" || existing.approvedAt || existing.approvedByUserId)) {
+      throw new AppError("Only an unapproved shared draft can be edited during approval.", 409);
+    }
+    if (nextStatus === existing.status) return serializeJob(existing);
     if (approving && reviewedRevision !== existing.updatedAt.toISOString()) {
+      if (!String(reviewedRevision || "").trim()) throw new AppError(missingRevision, 409);
       throw new AppError("Review the latest version of this requirement before approval.", 409);
     }
-    if (activating && (shared || existing.status === "DRAFT")) {
-      if (!context.activeRequirementManager) throw new AppError("Management approval is required", 403);
-      const requirement = normalizeJobInput({ ...serializeJob(existing), status: "ACTIVE" });
-      const client = await prisma.client.findUnique({ where: { id: requirement.clientId! }, select: { id: true, notes: true } });
-      if (!client || (shared && (client.notes?.includes("preserve a legacy job-to-client reference") || client.notes?.includes("preserve the ATS job-to-client reference")))) {
-        throw new AppError("Select an existing client before activating this requirement", 400);
-      }
+    const edits = approvalEdits(draftEdits);
+    const decision = approvalDecision(sheetDecision);
+    if (activating && (shared || existing.status === "DRAFT") && !context.activeRequirementManager) {
+      throw new AppError("Management approval is required", 403);
     }
     const reason = String(reasonInput || "").trim().slice(0, 500) || null;
     if (STATUS_REASON_REQUIRED.has(nextStatus) && !reason) {
@@ -209,30 +255,47 @@ class JobService {
 
     const job = await prisma.$transaction(async (tx) => {
       await this.requireCurrentVersion(tx, existing);
-      if (activating && shared) {
-        const sheet = await tx.requirementSheetSource.findUnique({ where: { jobId }, select: { reqId: true, issue: true, latest: true } });
-        if (sheet) {
-          const status = await tx.runtimeState.findUnique({ where: { key: sheetStatusKey } });
-          const summary = status?.value as { checkedAt?: string; failed?: boolean } | undefined;
-          const age = Date.now() - Date.parse(summary?.checkedAt || "");
-          if (!sheetsEnabled() || summary?.failed !== false || !Number.isFinite(age) || age < 0 || age >= MAX_SHEET_AGE_MS) {
-            throw new AppError("Sync Google Sheets in Jobs before activation. A successful sync within the last 10 minutes is required.", 409);
+      const sheet = activating && shared ? await tx.requirementSheetSource.findUnique({ where: { jobId } }) : null;
+      if (decision && (!sheet || sheet.issue !== revised || sheet.updatedAt.toISOString() !== decision.revision)) {
+        throw new AppError("Refresh and review the latest sheet revision before approval.", 409);
+      }
+      if (sheet) {
+        const status = await tx.runtimeState.findUnique({ where: { key: sheetStatusKey } });
+        if (!freshSheetPoll(status?.value)) {
+          throw new AppError("Sync Google Sheets in Jobs before activation. A successful sync within the last 10 minutes is required.", 409);
+        }
+        const sourceStatus = String((sheet.latest as string[])[10] || "").trim();
+        if (sheet.issue && sheet.issue !== revised) {
+          throw new AppError(`${sheet.reqId} · ${sheet.issue}. Correct the source in Google Sheets, then sync again.`, 409);
+        }
+        if (!["open","active"].includes(sourceStatus.toLowerCase())) {
+          throw new AppError(`${sheet.reqId} is ${sourceStatus || "missing its status"} in Google Sheets. Only open requirements can be activated.`, 409);
+        }
+        if (sheet.issue && !decision) {
+          throw new AppError(sheet.reqId + " has unreviewed changes. Select Review changes in Shared requirements before approving.", 409);
+        }
+        if (decision) {
+          if (!reviewDetails({ ...sheet, job:existing }, status?.value).canApplyJd) {
+            throw new AppError("Only a valid JD-only change can be resolved during approval. Review the source in Jobs.", 409);
           }
-          const sourceStatus = String((sheet.latest as string[])[10] || "").trim();
-          if (sheet.issue && sheet.issue !== "Review sheet changes") {
-            throw new AppError(`${sheet.reqId} · ${sheet.issue}. Correct the source in Google Sheets, then sync again.`, 409);
-          }
-          if (!["open","active"].includes(sourceStatus.toLowerCase())) {
-            throw new AppError(`${sheet.reqId} is ${sourceStatus || "missing its status"} in Google Sheets. Only open requirements can be activated.`, 409);
-          }
-          if (sheet.issue) {
-            throw new AppError(`${sheet.reqId} has unreviewed changes. Select Review changes in Shared requirements before approving.`, 409);
-          }
+          if (decision.applyJd) edits.jdText = (sheet.latest as string[])[16];
         }
       }
+      const data: JobRecord = {};
+      if (activating && (shared || existing.status === "DRAFT")) {
+        const requirement = normalizeJobInput({ ...mergeJobEdits(serializeJob(existing), edits), status: "ACTIVE" });
+        const client = await tx.client.findUnique({ where: { id: requirement.clientId! }, select: { id: true, notes: true } });
+        if (!client || (shared && (client.notes?.includes("preserve a legacy job-to-client reference") || client.notes?.includes("preserve the ATS job-to-client reference")))) {
+          throw new AppError("Select an existing client before activating this requirement", 400);
+        }
+        for (const key of Object.keys(edits)) data[key] = requirement[key as keyof typeof requirement];
+        if ("jdText" in edits) data.description = requirement.description;
+      }
+      if (sheet && decision) await recordSheetReview(tx, sheet, existing, context.user, decision.applyJd);
       const updated = await tx.job.update({
         where: { id: jobId },
         data: {
+          ...data,
           status: nextStatus,
           ...(approving ? { approvedAt: now, approvedByUserId: context.user.id } : {}),
           statusReason: reason,
@@ -242,6 +305,10 @@ class JobService {
           archivedAt: nextStatus === "ARCHIVED" ? now : nextStatus === "ACTIVE" || nextStatus === "DRAFT" ? null : existing.archivedAt
         }
       });
+      const changes = diffRecord({ ...existing }, data);
+      if (Object.keys(changes).length) {
+        await tx.jobAudit.create({ data: auditData(updated, context.user, "UPDATED", "DRAFT", "DRAFT", null, changes) });
+      }
       await tx.jobAudit.create({
         data: auditData(updated, context.user, approving ? "APPROVED" : nextStatus === "ARCHIVED" ? "ARCHIVED" : "STATUS_CHANGED", existing.status, nextStatus, reason, {
           status: { from: existing.status, to: nextStatus }
