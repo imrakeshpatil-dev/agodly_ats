@@ -5959,3 +5959,25 @@ html[data-density="compact"] .pipeline-col {
   display: flex; flex-wrap: wrap; justify-content: space-between;
   align-items: center; gap: .65rem; padding: .65rem 0; border-top: 1px solid var(--line);
 }
+
+.requirement-sheet .sheet-bar, .requirement-sheet .sheet-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 22px;
+}
+.requirement-sheet .table-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.requirement-sheet a { color: var(--accent); font-size: .86rem; font-weight: 700; text-underline-offset: 3px; }
+.requirement-sheet #sheetRecords { margin-top: 14px; max-height: 55vh; overflow: auto; padding-right: 8px; }
+.requirement-sheet .sheet-row { padding: 14px 0; border-top: 1px solid var(--line); }
+.requirement-sheet .sheet-row > div:first-child { flex: 1 1 360px; min-width: 0; overflow-wrap: anywhere; }
+.requirement-sheet .sheet-row strong { display: inline; margin-left: 12px; }
+.requirement-sheet .panel-subtitle { margin: 5px 0; }
+.requirement-sheet .sheet-alert, .requirement-sheet [role="alert"] { margin: 6px 0 0; color: var(--accent-warm); font-size: .88rem; }
+.requirement-sheet .sheet-diff { display: grid; grid-template-columns: minmax(100px, .7fr) 1fr 1fr; gap: 8px; background: var(--panel-soft); padding: 8px; font-size: .86rem; white-space: pre-wrap; }
+.requirement-sheet .sheet-diff span:last-child { color: var(--green); }
+@media (max-width: 680px) {
+  .requirement-sheet .sheet-diff { grid-template-columns: 1fr; }
+  .requirement-sheet .sheet-row strong { display: block; margin: 6px 0 0; }
+}

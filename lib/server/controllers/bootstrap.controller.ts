@@ -1,3 +1,4 @@
+import { sheetsEnabled } from "../services/requirement-intake/sheet-reader";
 import { backupSummary } from "../services/drive/cv-backup";
 import { mirrorEnabled } from "../services/drive/personal-vault";
 import { Request, Response } from "express";
@@ -25,6 +26,7 @@ export const getBootstrapState = async (req: Request, res: Response): Promise<vo
   res.status(200).json({
     success: true,
     features: {
+      sheetIntake: sheetsEnabled() && ["CEO", "Managing Director", "TA Manager"].includes(authUser.role),
       titanIntake: process.env.TITAN_REQUIREMENT_INTAKE_ENABLED === "true",
       driveBackup: mirrorEnabled() && authUser.id !== "usr-admin" && authUser.role !== "Viewer",
       driveCounts: mirrorEnabled() && ["CEO","Managing Director"].includes(authUser.role) ? await backupSummary() : undefined,

@@ -9,6 +9,8 @@ const dotenvResult = dotenv.config();
 // leaving unrelated process-manager settings (such as PORT) untouched.
 if ((process.env.NODE_ENV ?? dotenvResult.parsed?.NODE_ENV) === "production" && dotenvResult.parsed) {
   for (const key of [
+    "ATS_REQUIREMENTS_SHEET_ENABLED",
+    "ATS_REQUIREMENTS_SHEET_ID",
     "AGODLY_CV_DRIVE_ENABLED",
     "AGODLY_CV_DRIVE_FOLDER_ID",
     "AGODLY_CV_DRIVE_GRANT_PATH",

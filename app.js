@@ -1471,6 +1471,22 @@ function onSectionClick(event) {
     return;
   }
 
+  if (action === "sheet-toggle" && ui.jobs.sheetReview) {
+    ui.jobs.sheetReview.expanded = !ui.jobs.sheetReview.expanded;
+    renderSection();
+    return;
+  }
+  if (action === "sheet-sync") {
+    void refreshRequirementSheet({ action: "sync" });
+    return;
+  }
+  if (action === "sheet-review") {
+    const item = ui.jobs.sheetReview?.data?.items.find(row => row.id === actionNode.dataset.reqId);
+    if (item && confirm("Mark " + item.id + " reviewed? This clears the flag and keeps the ATS job unchanged. Edit the job separately to apply changes or close it.")) {
+      void refreshRequirementSheet({ action: "review", id: item.id, revision: item.revision, jobRevision: item.jobRevision });
+    }
+    return;
+  }
   if (action === "open-titan-intake-review") {
     void loadTitanIntakeReview();
     return;
@@ -4961,6 +4977,82 @@ function isSharedRequirementOpen(job) {
   return isSharedRequirement(job) && Boolean(job.approvedAt) && normalizeJobStatus(job.status) === "ACTIVE";
 }
 
+function renderRequirementSheet() {
+  if (!ui.sheetIntakeEnabled || !canManageRequirements()) return "";
+  const view = ui.jobs.sheetReview ||= { expanded: false, loading: false, checked: 0, data: null, error: "" };
+  if (!view.loading && Date.now() - view.checked > 60000) {
+    queueMicrotask(() => { if (view === ui.jobs.sheetReview && !view.loading && Date.now() - view.checked > 60000) void refreshRequirementSheet(); });
+  }
+  const { summary, items = [], url } = view.data || {};
+  const time = summary?.checkedAt && new Date(summary.checkedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
+  const stale = time && Date.now() - Date.parse(summary.checkedAt) > 600000;
+  const attention = item => Boolean(item.issue && item.issue !== "Inactive in sheet");
+  const rows = [...items].sort((a,b) => Number(attention(b)) - Number(attention(a)) || Number(!!b.jobId) - Number(!!a.jobId));
+  const warning = view.error || (summary?.failed || stale ? "Sync needs attention. Check Google access and the Requirements headers, then sync again before approving drafts." : "");
+  return `<section class="panel requirement-sheet" aria-label="Requirements from Google Sheets">
+    <div class="sheet-bar">
+      <div>
+        <p class="workspace-kicker">Google Sheets · Read only</p>
+        <h2 class="panel-title">Requirements intake</h2>
+        <p class="panel-subtitle" aria-live="polite">${time ? `${summary.open} open · ${summary.inactive} other · ${summary.linked} linked · ${summary.review} flagged` : "Waiting for the first sync"}</p>
+        <p class="panel-subtitle">${time ? "Last successful sync " + escapeHtml(time) + " · " : ""}Every 5 minutes</p>
+      </div>
+      <div class="table-actions">
+        ${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open sheet ↗</a>` : ""}
+        <button class="tool-btn" type="button" data-action="sheet-sync" ${view.loading ? "disabled" : ""}>${view.loading ? "Checking…" : "Sync now"}</button>
+        <button class="tool-btn primary" type="button" data-action="sheet-toggle" aria-expanded="${view.expanded}" aria-controls="sheetRecords">${view.expanded ? "Hide rows" : "Review rows"}</button>
+      </div>
+    </div>
+    ${warning ? `<p role="alert">${escapeHtml(warning)}</p>` : ""}
+    <div id="sheetRecords" data-scroll-preserve ${view.expanded ? "" : "hidden"}>
+      <p class="panel-subtitle">Only open rows create drafts. Review the job description and client before approval. Later changes in Sheets need a management decision in ATS.</p>
+      ${summary?.invalid?.length ? `<p role="alert">Check the Req ID in rows ${escapeHtml(summary.invalid.join(", "))}.</p>` : ""}
+      ${rows.map(item => {
+        const alerts = [attention(item) ? item.issue : "", item.needsClient ? "Select an ATS client" : "", item.jobStatus === "DRAFT" && !item.hasNotes ? "JD / notes empty in sheet" : ""].filter(Boolean);
+        const job = item.jobId && findById(state.jobs, item.jobId);
+        const link = item.row ? url + "&range=B" + item.row + ":R" + item.row : url;
+        return `<article class="sheet-row">
+          <div>
+            <a href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.id)} ↗</a>
+            <strong>${escapeHtml(item.title || "Untitled role")}</strong>
+            <p class="panel-subtitle">${escapeHtml(item.client || "No client")} · Sheet ${escapeHtml(item.row ? item.status || "unknown" : "row missing")} · ATS ${escapeHtml(item.jobStatus ? displayJobStatus(item.jobStatus) : "unlinked")}</p>
+            ${alerts.length ? `<p class="sheet-alert">${escapeHtml(alerts.join(" · "))}</p>` : ""}
+            ${item.changes.map(c => `<div class="sheet-diff"><b>${escapeHtml(c.field)}</b><span>${escapeHtml(c.before || "Blank")}</span><span>→ ${escapeHtml(c.after || "Blank")}</span></div>`).join("")}
+          </div>
+          <div class="table-actions">
+            ${job ? `<button class="tool-btn" type="button" data-action="edit-job" data-job-id="${escapeHtml(item.jobId)}">${item.jobStatus === "DRAFT" ? "Review draft" : "Edit job"}</button>` : ""}
+            ${item.changes.length ? `<button class="tool-btn" type="button" data-action="sheet-review" data-req-id="${escapeHtml(item.id)}" ${view.loading || warning ? "disabled" : ""}>Mark reviewed</button>` : ""}
+          </div>
+        </article>`;
+      }).join("") || '<p class="empty">No source rows to show.</p>'}
+    </div>
+  </section>`;
+}
+
+async function refreshRequirementSheet(body) {
+  const view = ui.jobs.sheetReview;
+  if (!ui.sheetIntakeEnabled || !canManageRequirements() || !view || view.loading) return;
+  const token = auth.token;
+  const current = () => token === auth.token && view === ui.jobs.sheetReview && canManageRequirements();
+  view.loading = true;
+  view.error = "";
+  if (body) renderSection();
+  try {
+    const data = await jobsApiRequest("/api/jobs/sheet-intake", body ? { method: "POST", body } : {});
+    if (!current()) return;
+    view.data = data;
+    if (body?.action === "sync") await hydrateStateFromBackend({ background: true });
+  } catch (error) {
+    if (!current()) return;
+    view.data = null;
+    view.error = error instanceof Error ? error.message : "Requirements unavailable. Retry sync.";
+  } finally {
+    view.checked = Date.now();
+    view.loading = false;
+    if (current() && ui.activeSection === "jobs" && ui.jobs.mode === "list") render({ preserveScroll: true });
+  }
+}
+
 function renderSharedRequirements() {
   const user = getCurrentUser();
   if (!["CEO", "Managing Director", "TA Manager", "Recruiter"].includes(normalizeUserRole(user?.role))) return "";
@@ -5048,6 +5140,7 @@ function startRequirementStream() {
 }
 
 function clearRequirementHistory() {
+  ui.jobs.sheetReview = null;
   ui.jobs.auditJobId = "";
   ui.jobs.auditEntries = [];
   ui.jobs.auditSources = [];
@@ -5158,6 +5251,7 @@ function renderJobsListSection() {
   }
 
   return `
+    ${ui.sheetIntakeEnabled ? renderRequirementSheet() : ""}
     ${renderSharedRequirements()}
     ${renderJdCandidateMatchWorkspace()}
     ${renderHiringDemandInsights()}
@@ -13401,6 +13495,7 @@ async function submitJobDraft(targetStatus) {
     const job = payload?.data?.job;
     if (!job) throw new Error("The Jobs API did not return the saved job.");
     replaceJobInState(job);
+    if (ui.jobs.sheetReview) ui.jobs.sheetReview.checked = 0;
     recordActivity("job", `Job ${editing ? "updated" : "created"}: ${job.title} (${displayJobStatus(job.status)})`);
     ui.jobs.mode = "list";
     ui.jobs.draft = createJobDraft();
@@ -15533,6 +15628,7 @@ async function logoutCurrentUser() {
   ui.agents = null;
   clearRequirementHistory();
   ui.titanIntakeEnabled = false;
+  ui.sheetIntakeEnabled = false;
   ui.mockSearch = null;
   ui.missingCVs = null; ui.cvFolder = null; ui.repository = null; ui.driveBackup = false; ui.driveCounts = null;
   ui.mockIngestion = null;
@@ -15663,6 +15759,8 @@ async function hydrateStateFromBackend(options = {}) {
     }
 
     ui.titanIntakeEnabled = payload.features?.titanIntake === true;
+    ui.sheetIntakeEnabled = payload.features?.sheetIntake === true;
+    if (!ui.sheetIntakeEnabled) ui.jobs.sheetReview = null;
     ui.driveBackup = payload.features?.driveBackup === true;
     ui.driveCounts = payload.features?.driveCounts || null;
     ui.mockSearch = payload.features?.mockMatching === true ? (ui.mockSearch || newMockSearch()) : null;

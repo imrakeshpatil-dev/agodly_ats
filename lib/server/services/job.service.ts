@@ -17,8 +17,30 @@ import {
   type JobStatus
 } from "./job-domain";
 import { prisma } from "./prisma.service";
+import { sheetsEnabled } from "./requirement-intake/sheet-reader";
 
 type JobRecord = Record<string, unknown>;
+
+export const sheetStatusKey = "sheet-intake:status";
+const MAX_SHEET_AGE_MS = 10 * 60_000;
+
+// The editor sends short field names. Apply an explicit edit (including a clear)
+// to both representations before merging with the existing stored values.
+const mergeJobEdits = (current: JobRecord, input: JobRecord): JobRecord => {
+  const merged = { ...current, ...input };
+  for (const [key, alias] of [
+    ["minExperience", "expMin"], ["maxExperience", "expMax"],
+    ["minBillingRate", "rateMin"], ["maxBillingRate", "rateMax"],
+    ["minCtcLpa", "ctcMin"], ["maxCtcLpa", "ctcMax"],
+    ["compensationUndisclosed", "ctcNotDisclosed"]
+  ]) {
+    if (input[key] !== undefined || input[alias] !== undefined) {
+      merged[key] = merged[alias] = input[key] !== undefined ? input[key] : input[alias];
+    }
+  }
+  if (input.jdText !== undefined) merged.description = input.jdText;
+  return merged;
+};
 
 const STATUS_REASON_REQUIRED = new Set<JobStatus>(["PAUSED", "ON_HOLD", "CLOSED", "CANCELLED", "ARCHIVED"]);
 
@@ -49,7 +71,13 @@ class JobService {
       });
       throw new AppError("Job not found", 404);
     }
-    const audit = await prisma.jobAudit.findMany({ where: { jobId }, orderBy: { createdAt: "desc" }, take: 100 });
+    // A manager may have removed internal notes or commercial terms before publishing.
+    // Keep the original audit trail for management, including the draft edits.
+    const hideDraftHistory = job.visibilityScope === "RECRUITMENT_TEAM" && !context.activeRequirementManager;
+    const audit = await prisma.jobAudit.findMany({
+      where: { jobId, ...(hideDraftHistory ? { NOT: { toStatus: "DRAFT" } } : {}) },
+      orderBy: { createdAt: "desc" }, take: 100
+    });
     return { job: serialized, audit: audit.map(serializeAudit) };
   }
 
@@ -79,7 +107,12 @@ class JobService {
     return this.insertSharedDraft(tx, normalized, null);
   }
 
-  private async insertSharedDraft(tx: Prisma.TransactionClient, normalized: ReturnType<typeof normalizeJobInput>, actor: AuthUser | null) {
+  async createSheetDraft(tx: Prisma.TransactionClient, input: JobRecord, reqId: string): Promise<Job> {
+    const normalized = normalizeJobInput({ ...input, status: "DRAFT", visibilityScope: "RECRUITMENT_TEAM", ownerUserId: null });
+    return this.insertSharedDraft(tx, normalized, null, reqId);
+  }
+
+  private async insertSharedDraft(tx: Prisma.TransactionClient, normalized: ReturnType<typeof normalizeJobInput>, actor: AuthUser | null, reqId?: string) {
     const job = await tx.job.create({
       data: {
         ...toPrismaJobData(normalized),
@@ -91,7 +124,8 @@ class JobService {
       }
     });
     await tx.jobAudit.create({
-      data: auditData(job, actor, actor ? "CREATED" : "TITAN_EMAIL_DRAFT", null, "DRAFT", null, {
+      data: auditData(job, actor, actor ? "CREATED" : reqId ? "SHEETS_DRAFT" : "TITAN_EMAIL_DRAFT", null, "DRAFT", null, {
+        ...(reqId ? { reqId } : {}),
         title: job.title, referenceNo: job.referenceNo
       })
     });
@@ -113,11 +147,11 @@ class JobService {
       throw new AppError("Create a shared draft for management approval", 409);
     }
     const normalized = normalizeJobInput({
-      ...existingRecord, ...input, status: existing.status,
+      ...mergeJobEdits(existingRecord, input), status: existing.status,
       ...(shared ? { visibilityScope: existing.visibilityScope, ownerUserId: existing.ownerUserId, assignedRecruiterId: null } : {})
     }, {
       existingStatus: existing.status,
-      defaultOwnerUserId: existing.ownerUserId || context.user.id
+      defaultOwnerUserId: existing.ownerUserId || (shared ? undefined : context.user.id)
     });
     if (normalized.visibilityScope !== existing.visibilityScope) {
       this.assertCanUseVisibilityScope(context, normalized.visibilityScope);
@@ -170,6 +204,20 @@ class JobService {
 
     const job = await prisma.$transaction(async (tx) => {
       await this.requireCurrentVersion(tx, existing);
+      if (activating && shared) {
+        const sheet = await tx.requirementSheetSource.findUnique({ where: { jobId }, select: { issue: true, latest: true } });
+        if (sheet) {
+          const status = await tx.runtimeState.findUnique({ where: { key: sheetStatusKey } });
+          const summary = status?.value as { checkedAt?: string; failed?: boolean } | undefined;
+          const age = Date.now() - Date.parse(summary?.checkedAt || "");
+          if (!sheetsEnabled() || summary?.failed !== false || !Number.isFinite(age) || age < 0 || age >= MAX_SHEET_AGE_MS) {
+            throw new AppError("Sync Google Sheets in Jobs before activation. A successful sync within the last 10 minutes is required.", 409);
+          }
+          if (sheet.issue || !["open","active"].includes(String((sheet.latest as string[])[10]).toLowerCase())) {
+            throw new AppError("Check Google Sheets in Jobs. Resolve the source issue and confirm the requirement is open before activation.", 409);
+          }
+        }
+      }
       const updated = await tx.job.update({
         where: { id: jobId },
         data: {

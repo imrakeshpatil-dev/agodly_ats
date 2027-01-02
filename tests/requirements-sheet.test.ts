@@ -1,0 +1,261 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import Database from "better-sqlite3";
+
+const workbook = "synthetic-ats-workbook-for-tests";
+const row = (id: string, title = "Platform Engineer", status = "Open") =>
+  [id, "Client A", title, "Terraform", "C2C", "High", "Recruiter", "15 Dec 2026", "17 Jan 2027", "2",
+    status, "5+", "14:00–22:00", "Remote", "₹1,600.00", "INR/hour", "Experience running Terraform in production."];
+
+test("Sheets intake reads only the pinned Requirements range and fails closed on schema or identity changes", async () => {
+  process.env.ATS_REQUIREMENTS_SHEET_ID = workbook;
+  const { readRequirements, columns, tabId } = await import("../lib/server/services/requirement-intake/sheet-reader");
+  const dataFilters = [{ gridRange: { sheetId: tabId, startRowIndex: 5, startColumnIndex: 1, endColumnIndex: 18 } }];
+  const valueRange = { range: "'Requirements'!B6:R1000", values: [columns, row("REQ-1")] };
+  const response = (range = valueRange, spreadsheetId = workbook, filters = dataFilters) =>
+    Response.json({ spreadsheetId, valueRanges: [{ dataFilters: filters, valueRange: range }] });
+  const rows = await readRequirements("synthetic", async (url, init) => {
+    assert.equal(url, "https://sheets.googleapis.com/v4/spreadsheets/" + workbook + "/values:batchGetByDataFilter");
+    assert.equal(init?.method, "POST");
+    assert.equal(init?.redirect, "error");
+    assert.equal(init?.cache, "no-store");
+    assert.deepEqual(JSON.parse(String(init?.body)), { dataFilters, majorDimension: "ROWS", valueRenderOption: "FORMATTED_VALUE" });
+    return response();
+  });
+  assert.deepEqual(rows, [row("REQ-1")]);
+  for (const invalid of [
+    response({ ...valueRange, values: [columns.slice(1)] }),
+    response({ ...valueRange, range: "Candidates!B6:R1000" }),
+    response({ ...valueRange, values: [columns, [...row("REQ-1"), "extra"]] }),
+    response(valueRange, "different-workbook"),
+    response(valueRange, workbook, [{ gridRange: { ...dataFilters[0].gridRange, sheetId: tabId + 1 } }]),
+    new Response(null, { status: 403 })
+  ]) await assert.rejects(readRequirements("synthetic", async () => invalid));
+});
+
+test("Sheets reconciliation preserves ownership, requires approval and never publishes or overwrites on sync", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "sheet-intake-"));
+  const filename = path.join(directory, "fixture.sqlite");
+  Object.assign(process.env, {
+    DATABASE_URL: "file:" + filename, AGODLY_DATA_DIR: directory, AUTH_TOKEN_SECRET: "test-only-secret-for-intake-auth",
+    AI_PROVIDER: "disabled", ADMIN_PASSWORD: "", AGODLY_MOCK_INGESTION: "false",
+    ATS_REQUIREMENTS_SHEET_ID: workbook, ATS_REQUIREMENTS_SHEET_ENABLED: "true"
+  });
+  const sqlite = new Database(filename);
+  for (const entry of (await readdir("prisma/migrations", { withFileTypes: true })).sort((a,b) => a.name.localeCompare(b.name))) {
+    if (entry.isDirectory()) sqlite.exec(await readFile(path.join("prisma/migrations", entry.name, "migration.sql"), "utf8"));
+  }
+  sqlite.close();
+  const { prisma } = await import("../lib/server/services/prisma.service");
+  t.after(async () => { await prisma.$disconnect(); await rm(directory, { recursive: true, force: true }); });
+  const network = t.mock.method(globalThis, "fetch", async () => { throw Error("Unexpected external call"); });
+  const { reconcileSheet, sheetReport, sheetDraft } = await import("../lib/server/services/requirement-intake/sheet-sync");
+  const { authService } = await import("../lib/server/services/auth.service");
+  const { hashPassword } = await import("../lib/server/utils/password");
+  const { GET: getJobs } = await import("../app/api/jobs/route");
+  const { GET: getJob, PATCH: updateJob } = await import("../app/api/jobs/[id]/route");
+  const { GET, POST } = await import("../app/api/jobs/sheet-intake/route");
+  const { POST: approve } = await import("../app/api/jobs/[id]/status/route");
+  const users = [
+    { id: "mock-manager", name: "Manager", email: "manager@agodly.com", status: "Active", role: "Managing Director" },
+    { id: "mock-recruiter", name: "Recruiter", email: "recruiter@agodly.com", status: "Active", role: "Recruiter" }
+  ].map(user => ({ ...user, passwordHash: hashPassword("synthetic-password") }));
+  const candidateData = { candidates: [{ id: "keep-candidate", ownerUserId: "mock-recruiter", stage: "Qualified" }] };
+  await prisma.runtimeState.createMany({ data: [{ key: "app-state", value: { users } }, { key: "candidate-store", value: candidateData }] });
+  const candidate = await prisma.candidate.create({ data: { ...candidateData.candidates[0], name: "Test Candidate", assignedRecruiterId: users[1].id } });
+  await prisma.client.create({ data: { id: "client-a", name: "Client A" } });
+  const login = (email: string) => authService.login(email, "synthetic-password");
+  const mgr = (await login(users[0].email))!.token;
+  const rec = (await login(users[1].email))!.token;
+  const endpoint = "/api/jobs/sheet-intake";
+  const request = (token: string, pathname: string, body?: object, method = body ? "POST" : "GET") => new Request("http://localhost" + pathname, {
+    method,
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body && JSON.stringify(body)
+  });
+  const list = async (token: string) => (await (await getJobs(request(token, "/api/jobs"))).json()).data.jobs;
+  const item = async (id: string) => (await sheetReport()).items.find(i => i.id === id)!;
+  const open = row("REQ-1");
+  const hold = row("REQ-2", "QA Engineer", "On hold");
+  const closed = row("REQ-3", "Data Analyst", "Closed");
+  const badRate = row("REQ-4", "Consultant");
+  badRate[14] = "1,2a0";
+  const others = [hold, closed, badRate, row("REQ-5", "Architect"), row(" req-5 ", "Architect"),
+    row("REQ-6", "Network Engineer", "Maybe"), row("REQ-7", " platform   ENGINEER "), row("", "Missing ID"), []];
+  await t.test("rejects malformed dates, headcount, rate, spreadsheet errors and missing fields", () => {
+    for (const [index, value] of [[8, "31 Feb 2027"], [9, "two"], [13, ""], [14, "-1000"], [15, "USD/hour"], [16, "#REF!"]] as const) {
+      const invalid = [...open];
+      invalid[index] = value;
+      assert.throws(() => sheetDraft(invalid, "client-a"));
+    }
+    const monthly = [...open];
+    monthly[14] = "₹1,20,000.00";
+    monthly[15] = "INR/month";
+    assert.equal(sheetDraft(monthly, "client-a").maxBillingRate, 120000);
+  });
+  await t.test("imports once and quarantines duplicates, invalid or inactive rows even after row reordering", async () => {
+    const result = await reconcileSheet([open, ...others]);
+    assert.equal(result.created, 1);
+    assert.deepEqual(result.invalid, [15]);
+    assert.equal((await item("REQ-2")).issue, "Inactive in sheet");
+    assert.equal((await item("REQ-3")).issue, "Inactive in sheet");
+    assert.match((await item("REQ-4")).issue, /rate/);
+    assert.equal((await item("REQ-5")).issue, "Duplicate Req ID");
+    assert.equal((await item("REQ-6")).issue, "Check status");
+    assert.equal((await item("REQ-7")).issue, "Possible existing job");
+    assert.equal((await reconcileSheet([...others, open])).created, 0);
+    assert.equal((await item("REQ-1")).row, 7 + others.length);
+    assert.equal(await prisma.job.count(), 1);
+    assert.equal((await prisma.jobAudit.findFirstOrThrow()).action, "SHEETS_DRAFT");
+    await assert.rejects(reconcileSheet([], result.started - 1), /Superseded/);
+    assert.equal((await item("REQ-1")).issue, "");
+  });
+  const saved = await prisma.job.findFirstOrThrow();
+  const jobPath = "/api/jobs/" + saved.id;
+  const params = { params: Promise.resolve({ id: saved.id }) };
+  const activate = (token: string, reviewedRevision = saved.updatedAt.toISOString()) =>
+    approve(request(token, jobPath + "/status", { status: "ACTIVE", reviewedRevision }), params);
+  const review = (token: string, details: object) => POST(request(token, endpoint, { action: "review", ...details }));
+  await t.test("only active management can see drafts and access the source report", async () => {
+    assert.equal(saved.status, "DRAFT");
+    assert.equal(saved.visibilityScope, "RECRUITMENT_TEAM");
+    assert.equal(saved.ownerUserId, null);
+    assert.equal(saved.assignedRecruiterId, null);
+    assert.equal(saved.approvedAt, null);
+    assert.equal(saved.clientId, "client-a");
+    assert.equal(saved.maxBillingRate, 1600);
+    assert.equal(saved.billingRateType, "Hourly");
+    assert.equal(saved.minExperience, 5);
+    assert.equal(saved.workingHours, "14:00–22:00");
+    assert.equal(saved.targetClosureAt?.toISOString().slice(0,10), "2027-01-17");
+    assert.equal((await list(rec)).length, 0);
+    assert.equal((await list(mgr)).length, 1);
+    assert.equal((await GET(new Request("http://localhost" + endpoint))).status, 401);
+    assert.equal((await GET(request(rec, endpoint))).status, 403);
+    assert.equal((await POST(request(rec, endpoint, { action: "sync" }))).status, 403);
+    assert.equal((await POST(request(mgr, endpoint, { action: "bogus" }))).status, 400);
+    const report = await GET(request(mgr, endpoint));
+    assert.equal(report.status, 200);
+    assert.equal(report.headers.get("cache-control"), "private, no-store");
+    assert.equal((await report.json()).items.length, 7);
+    assert.ok([403,404].includes((await activate(rec)).status));
+  });
+  await t.test("activation fails closed if polling is disabled, missing, failed or at least ten minutes old", async () => {
+    const key = "sheet-intake:status";
+    const checkedAt = new Date().toISOString();
+    process.env.ATS_REQUIREMENTS_SHEET_ENABLED = "false";
+    try {
+      assert.equal((await activate(mgr)).status, 409);
+    } finally {
+      process.env.ATS_REQUIREMENTS_SHEET_ENABLED = "true";
+    }
+    for (const value of [
+      { failed: true, checkedAt }, { failed: false, checkedAt: "invalid" },
+      { failed: false, checkedAt: new Date(Date.now() - 600_000).toISOString() }
+    ]) {
+      await prisma.runtimeState.update({ where: { key }, data: { value } });
+      assert.equal((await activate(mgr)).status, 409);
+    }
+    await prisma.runtimeState.delete({ where: { key } });
+    assert.equal((await activate(mgr)).status, 409);
+    assert.deepEqual(await prisma.job.findFirstOrThrow(), saved);
+    await reconcileSheet([open, ...others]);
+  });
+  await t.test("missing and conflicting source rows block approval without removing the linked job", async () => {
+    await reconcileSheet(others);
+    const missing = await item("REQ-1");
+    assert.equal(missing.issue, "Missing from sheet");
+    assert.equal(missing.row, null);
+    assert.equal(missing.jobId, saved.id);
+    assert.equal((await activate(mgr)).status, 409);
+    await reconcileSheet([open, row("req-1"), ...others]);
+    assert.equal((await item("REQ-1")).issue, "Duplicate Req ID");
+    assert.equal((await activate(mgr)).status, 409);
+  });
+  await t.test("review is versioned, auditable and cannot activate a held job or overwrite its terms", async () => {
+    const revised = [...open];
+    revised[10] = "On hold";
+    revised[14] = "₹1,850";
+    await reconcileSheet([revised, ...others]);
+    const change = await item("REQ-1");
+    assert.equal(change.issue, "Review sheet changes");
+    assert.deepEqual(change.changes.map(c => c.field), ["Status", "Bill ceiling (excl. GST)"]);
+    assert.equal((await review(rec, change)).status, 403);
+    assert.equal((await review(mgr, { ...change, revision: "stale" })).status, 409);
+    assert.equal((await review(mgr, { ...change, jobRevision: "stale" })).status, 409);
+    const beforeReview = (await sheetReport()).summary!.review;
+    const acknowledged = await review(mgr, change);
+    assert.equal(acknowledged.status, 200);
+    assert.equal((await acknowledged.json()).summary.review, beforeReview - 1);
+    assert.equal((await review(mgr, change)).status, 409);
+    assert.equal((await item("REQ-1")).issue, "");
+    assert.equal((await activate(mgr)).status, 409);
+    assert.deepEqual(await prisma.job.findFirstOrThrow(), saved);
+    const audit = await prisma.jobAudit.findFirstOrThrow({ where: { action: "SHEET_CHANGE_REVIEWED" } });
+    assert.equal(audit.actorId, users[0].id);
+    await reconcileSheet([open, ...others]);
+    assert.equal((await activate(mgr)).status, 409);
+    assert.equal((await review(mgr, await item("REQ-1"))).status, 200);
+  });
+  await t.test("the published JD and commercial terms reflect manager edits, with draft history private", async () => {
+    const edit = async (fields: object) => {
+      const response = await updateJob(request(mgr, jobPath, fields, "PATCH"), params);
+      const payload = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(payload));
+      return payload.data.job;
+    };
+    const jdText = "Public Terraform role";
+    const first = await edit({ jdText, expMin: 6, expMax: 9, rateMin: 1500, rateMax: 1700 });
+    assert.equal(first.ownerUserId, "");
+    assert.equal(first.assignedRecruiterId, "");
+    const savedDraft = await prisma.job.findUniqueOrThrow({ where: { id: saved.id } });
+    assert.equal(savedDraft.ownerUserId, null);
+    assert.equal(savedDraft.assignedRecruiterId, null);
+    assert.equal(first.description, jdText);
+    assert.equal(first.jdText, jdText);
+    assert.equal(first.minExperience, 6);
+    assert.equal(first.maxExperience, 9);
+    assert.equal(first.minBillingRate, 1500);
+    assert.equal(first.maxBillingRate, 1700);
+    const edited = await edit({ expMin: 0, expMax: "", rateMin: "", maxBillingRate: 1750 });
+    assert.equal(edited.minExperience, 0);
+    assert.equal(edited.maxExperience, null);
+    assert.equal(edited.minBillingRate, null);
+    assert.equal(edited.rateMax, 1750);
+    assert.equal((await activate(mgr, edited.updatedAt)).status, 200);
+    const details = async (token: string) => {
+      const response = await getJob(request(token, jobPath), params);
+      assert.equal(response.status, 200);
+      return (await response.json()).data;
+    };
+    const published = await details(rec);
+    assert.equal(published.job.description, jdText);
+    assert.equal(published.job.jdText, jdText);
+    assert.ok(!JSON.stringify(published).includes(open[16]));
+    assert.ok(published.audit.some((a: { action: string }) => a.action === "APPROVED"));
+    assert.ok(JSON.stringify((await details(mgr)).audit).includes(open[16]));
+    assert.equal((await list(rec))[0].status, "ACTIVE");
+    await reconcileSheet([row("REQ-1", open[2], "Closed"), ...others]);
+    assert.equal((await item("REQ-1")).issue, "Review sheet changes");
+    assert.equal((await list(rec))[0].status, "ACTIVE");
+  });
+  await t.test("opening a held row creates one draft and deleting the draft does not resurrect it", async () => {
+    const reopened = [open, row("REQ-2", hold[2], "Active"), ...others.slice(1)];
+    assert.equal((await reconcileSheet(reopened)).created, 1);
+    const draft = await item("REQ-2");
+    assert.equal(draft.jobStatus, "DRAFT");
+    await prisma.job.delete({ where: { id: draft.jobId! } });
+    assert.equal((await reconcileSheet(reopened)).created, 0);
+    assert.equal((await item("REQ-2")).issue, "ATS job removed");
+  });
+  await t.test("revoked managers lose access immediately and candidate records remain unchanged", async () => {
+    await prisma.runtimeState.update({ where: { key: "app-state" }, data: { value: { users: [{ ...users[0], status: "Archived" }, users[1]] } } });
+    assert.ok([401,403].includes((await GET(request(mgr, endpoint))).status));
+    assert.ok([401,403].includes((await POST(request(mgr, endpoint, { action: "review" }))).status));
+    assert.deepEqual((await prisma.runtimeState.findUniqueOrThrow({ where: { key: "candidate-store" } })).value, candidateData);
+    assert.deepEqual(await prisma.candidate.findMany(), [candidate]);
+    assert.equal(network.mock.callCount(), 0);
+  });
+});

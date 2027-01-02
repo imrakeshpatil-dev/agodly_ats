@@ -19,6 +19,13 @@ export async function init(): Promise<void> {
     wakeBackup();
     setInterval(wakeBackup,60000).unref();
   }
+  if (process.env.NODE_ENV === "production" && process.env.NEXT_PHASE !== "phase-production-build" &&
+      process.env.ATS_REQUIREMENTS_SHEET_ENABLED === "true" && process.env.AGODLY_MOCK_INGESTION !== "true") {
+    const { syncSheet } = await import("./lib/server/services/requirement-intake/sheet-sync");
+    const poll = () => void syncSheet().catch(() => logger.error("Requirements sync failed. Check Google Sheets access and headers."));
+    setTimeout(poll, 10000).unref();
+    setInterval(poll, 5 * 60_000).unref();
+  }
   logger.info("Agodly ATS instrumentation initialized", {
     environment: process.env.NODE_ENV ?? "development"
   });

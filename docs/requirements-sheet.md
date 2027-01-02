@@ -1,0 +1,19 @@
+# Google Sheets requirement intake
+
+## Using the queue
+
+In **Jobs → Requirements intake → Review rows**, active managers can open each source row, inspect the ATS status and review drafts. Check the client, job description, internal notes, skills, rate unit and location before approving in **Shared requirements**. Approval makes the job available to the entire active recruitment team. The sheet's owner column does not assign a recruiter or transfer candidates. The importer sends no email.
+
+The ATS checks the selected workbook every five minutes. It reads only the pinned Requirements grid from B6 through R, including headers. The Google file picker grant may allow edits at Google. The importer uses only the read operation. A changed tab name, layout, missing access or more than 5,000 data rows stops the import. Use **Sync now** after restoring access or correcting the layout. Sheet-linked activations require a successful sync within ten minutes.
+
+Keep each Req ID unique and stable across sorting, corrections and status changes. New Open or Active rows create management drafts. An unmatched client stays blank until a manager chooses the right ATS client. Missing IDs, conflicting rows, unsupported rates, possible existing roles and removed source rows need review. A similar title for the same client can represent a legitimate repeat opening. Check the existing job before creating a separate requirement manually. Never reuse a deleted requirement's ID.
+
+Changes to linked rows never edit or close jobs automatically. Review the differences and update the job or its status in ATS as appropriate. **Mark reviewed** records the decision to keep the current ATS values and clears the flag. It never copies the new values, publishes a draft or closes an existing job.
+
+## Operation and recovery
+
+Use the existing private ATS Drive grant and enable the Google Sheets API for that project. For initial selection, set ATS_REQUIREMENTS_SHEET_ID privately and run `node_modules/.bin/tsx scripts/select-requirements-sheet.ts` on the trusted workstation with the local picker key and grant. Choose the approved workbook and check the confirmation. Keep the workbook ID in the Actions secret of the same name. A different workbook or grid requires an explicit migration because the stored Req IDs belong to one source.
+
+Deployment verifies the backup first, applies the additive source-table migration, tests Google access and starts the poller. The verify-sheet-intake workflow checks the persisted result without starting a poll. The Jobs screen shows the last successful check and row details.
+
+To pause, set ATS_REQUIREMENTS_SHEET_ENABLED=false in the protected server environment and restart the ATS process. Deployments respect this explicit pause. Re-enable it only after checking access. An application rollback can use the prior commit and protected configuration with the additive table left in place. Imported drafts remain in the shared queue. Review them before any rollback to an older version that lacks the sheet checks. Avoid restoring the entire database over subsequent recruiting activity.

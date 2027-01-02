@@ -98,12 +98,26 @@ model Job {
   client                 Client?   @relation(fields: [clientId], references: [id])
   requirementSubmissions RequirementSubmission[]
   emailSources            RequirementEmailSource[]
+  sheetSource             RequirementSheetSource?
 
   @@index([status, createdAt])
   @@index([clientId])
   @@index([assignedRecruiterId])
   @@index([visibilityScope])
   @@index([archivedAt])
+}
+
+model RequirementSheetSource {
+  reqId      String    @id
+  jobId      String?   @unique
+  rowNumber  Int?
+  imported   Boolean   @default(false)
+  original   Json
+  latest     Json
+  issue      String    @default("")
+  updatedAt  DateTime  @updatedAt
+  createdAt  DateTime  @default(now())
+  job        Job?      @relation(fields: [jobId], references: [id], onDelete: SetNull)
 }
 
 model RequirementEmailSource {

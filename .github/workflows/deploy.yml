@@ -21,6 +21,7 @@ on:
           - deploy
           - rollback-check
           - verify-shared-requirements
+          - verify-sheet-intake
 
 concurrency:
   group: production-deploy
@@ -28,6 +29,7 @@ concurrency:
 
 jobs:
   validate:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation != 'verify-sheet-intake'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -149,11 +151,12 @@ jobs:
         env:
           DEPLOY_OPENAI_API_KEY: ${{ secrets.DEPLOY_OPENAI_API_KEY }}
           ATS_CV_DRIVE_PRODUCTION_GRANT: ${{ secrets.ATS_CV_DRIVE_PRODUCTION_GRANT }}
+          DEPLOY_REQUIREMENTS_SHEET_ID: ${{ secrets.ATS_REQUIREMENTS_SHEET_ID }}
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
           key: ${{ secrets.SSH_KEY }}
-          envs: DEPLOY_OPENAI_API_KEY,ATS_CV_DRIVE_PRODUCTION_GRANT
+          envs: DEPLOY_OPENAI_API_KEY,ATS_CV_DRIVE_PRODUCTION_GRANT,DEPLOY_REQUIREMENTS_SHEET_ID
           script_stop: true
           script: |
             set -e
@@ -177,6 +180,9 @@ jobs:
               node_modules/.bin/tsx scripts/install-production-drive.ts
             fi
             unset ATS_CV_DRIVE_PRODUCTION_GRANT
+            node_modules/.bin/tsx scripts/requirements-sheet.ts --configure
+            unset DEPLOY_REQUIREMENTS_SHEET_ID
+            sheet_start=$(date +%s)
             echo ">> Restarting only agodly-ats..."
             pm2 restart agodly-ats
             pm2 save
@@ -192,6 +198,7 @@ jobs:
             done
             test "$ready" = "1"
             echo ""
+            node_modules/.bin/tsx scripts/requirements-sheet.ts --after-restart "$sheet_start"
             echo "Deploy OK: $(git rev-parse HEAD)"
 
   rollback-check:
@@ -254,3 +261,22 @@ jobs:
             . ./.env
             set +a
             node scripts/verify-production-shared-requirements.mjs
+
+  verify-sheet-intake:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'verify-sheet-intake'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the last scheduled import without triggering a sync
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          script_stop: true
+          script: |
+            set -e
+            export NVM_DIR="$HOME/.nvm"
+            . "$NVM_DIR/nvm.sh"
+            cd ~/htdocs/admin.agodly.com
+            node_modules/.bin/tsx scripts/requirements-sheet.ts --verify "$(( $(date +%s) - 330 ))"
