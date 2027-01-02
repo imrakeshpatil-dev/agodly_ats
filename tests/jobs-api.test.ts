@@ -109,16 +109,6 @@ test("job migration is additive and the interface exposes structured controls", 
   assert.match(browser, /data-action="build-insight-candidate-pool"/);
 });
 
-test("jobs list starts with all statuses and makes empty filters recoverable", async () => {
-  const browser = await read("app.js");
-
-  assert.match(browser, /statusFilter: "all"/);
-  assert.match(browser, /Showing \$\{jobCountLabel\}/);
-  assert.match(browser, /data-action="clear-job-filters"/);
-  assert.match(browser, /No jobs match these filters/);
-  assert.match(browser, /Show all jobs/);
-});
-
 test("job creation guides JD extraction, review, routing, and publish readiness", async () => {
   const browser = await read("app.js");
 
@@ -132,9 +122,13 @@ test("job creation guides JD extraction, review, routing, and publish readiness"
   assert.match(browser, /assignedRecruiterId/);
 });
 
-test("Jobs shows recruiters status badges and filters without status or archive actions", async () => {
+async function jobsView() {
   const source = await read("app.js");
+  const defaults = source.match(/^const DEFAULT_JOB_FILTERS = .*;$/m)?.[0];
+  assert.ok(defaults);
+  assert.match(source, /jobs: \{\s+mode: "list",\s+createStep: 1,\s+\.\.\.DEFAULT_JOB_FILTERS,/);
   const helpers = ["renderJobsListSection", "canManageRequirements", "isSharedRequirement",
+    "onSectionClick", "filteredJobs", "matchesJobStatusFilter",
     "normalizeJobStatus", "displayJobStatus", "statusBadge", "escapeHtml", "findById",
     "normalizeWorkModeLabel", "normalizeJobType"].map(name => {
     const start = source.indexOf("function " + name + "(");
@@ -142,20 +136,62 @@ test("Jobs shows recruiters status badges and filters without status or archive 
     return source.slice(start, source.indexOf("\n}", start) + 2);
   }).join("\n");
   const jobs = [
-    { id: "old", title: "One", visibilityScope: "DIRECT_TEAM", status: "ACTIVE" },
-    { id: "org", title: "Two", visibilityScope: "ORGANIZATION", status: "CLOSED" },
+    { id: "old", title: "One", clientId: "a", visibilityScope: "DIRECT_TEAM", status: "ACTIVE" },
+    { id: "org", title: "Two", clientId: "a", visibilityScope: "ORGANIZATION", status: "CLOSED" },
+    { id: "other", title: "Other", clientId: "b", visibilityScope: "ORGANIZATION", status: "ACTIVE" },
     { id: "shared", title: "Three", visibilityScope: "RECRUITMENT_TEAM", status: "ON_HOLD" },
     { id: "draft", title: "Four", visibilityScope: "RECRUITMENT_TEAM", status: "DRAFT" }
   ];
   const empty = () => "";
-  const render = (role: string) => runInNewContext(helpers + "\nrenderJobsListSection()", {
-    getCurrentUser: () => ({ role }), normalizeUserRole: String, filteredJobs: () => jobs,
-    state: { clients: [], users: [] }, ui: { jobs: { insights: [] } },
+  const filters = runInNewContext(defaults + "\n({ ...DEFAULT_JOB_FILTERS, insights: [] })");
+  const run = (role: string, call: string) => runInNewContext([defaults, helpers, call].join("\n"), {
+    getCurrentUser: () => ({ role }), normalizeUserRole: String, matchesSearch: () => true,
+    inSelectedPeriod: () => true, el: {}, renderSection: empty,
+    state: { jobs, clients: [{ id: "a", name: "A" }, { id: "b", name: "B" }], users: [] },
+    ui: { jobs: filters, search: "", period: "all" },
     canCurrentUserAccessFounderWorkspace: () => false, JOB_STATUS_OPTIONS: ["ACTIVE", "CLOSED"],
     formatJobCommercials: empty, renderSharedRequirements: empty, renderJdCandidateMatchWorkspace: empty,
     renderHiringDemandInsights: empty, renderJobAiShortlistPanel: empty, renderTitanIntakeReview: empty,
     renderJobAuditPanel: empty, requirementApprovalButton: () => "Approve and activate"
   }) as string;
+  return {
+    filters, jobs,
+    render: (role: string) => run(role, "renderJobsListSection()"),
+    click: (action: string) => run("Recruiter", `onSectionClick({target:{closest:()=>({dataset:{action:"${action}"}})}})`)
+  };
+}
+
+test("Jobs starts with active roles across clients and allows showing all jobs and resetting", async () => {
+  const { render, filters, jobs, click } = await jobsView();
+  for (const role of ["Recruiter", "Managing Director"]) {
+    const html = render(role);
+    assert.match(html, /Showing 2 of 5 jobs/);
+    assert.match(html, /value="active" selected>Active/);
+    assert.match(html, /value="all" selected>All clients/);
+    assert.match(html, /<strong>One<\/strong>/);
+    assert.match(html, /<strong>Other<\/strong>/);
+    assert.doesNotMatch(html, /<strong>Two<\/strong>/);
+    assert.match(html, /Show all jobs/);
+  }
+  click("show-all-jobs");
+  assert.match(render("Recruiter"), /Showing 5 of 5 jobs/);
+  filters.clientFilter = "a";
+  filters.statusFilter = "closed";
+  assert.match(render("Recruiter"), /Showing 1 of 5 jobs/);
+  assert.match(render("Recruiter"), /<strong>Two<\/strong>/);
+  filters.search = "unmatched";
+  assert.match(render("Recruiter"), /No jobs match these filters/);
+  click("clear-job-filters");
+  assert.match(render("Recruiter"), /Showing 2 of 5 jobs/);
+  jobs.forEach(job => { job.status = "CLOSED"; });
+  assert.match(render("Recruiter"), /No active jobs/);
+  click("show-all-jobs");
+  assert.match(render("Recruiter"), /Showing 5 of 5 jobs/);
+});
+
+test("Jobs shows recruiters status badges and filters without status or archive actions", async () => {
+  const { render, click } = await jobsView();
+  click("show-all-jobs");
   for (const role of ["Recruiter", "Viewer"]) {
     const html = render(role);
     assert.doesNotMatch(html, /job-status-change|archive-job|Approve and activate/);
@@ -166,7 +202,7 @@ test("Jobs shows recruiters status badges and filters without status or archive 
   }
   for (const role of ["CEO", "Managing Director", "TA Manager"]) {
     const html = render(role);
-    assert.equal(html.match(/data-action="job-status-change"/g)?.length, 3);
+    assert.equal(html.match(/data-action="job-status-change"/g)?.length, 4);
     assert.match(html, /archive-job/);
     assert.match(html, /Approve and activate/);
   }

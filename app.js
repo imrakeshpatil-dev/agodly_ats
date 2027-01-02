@@ -81,6 +81,7 @@ const CLOSURE_TYPE_OPTIONS = ["FTE", "Contractual"];
 const TRACKING_STATUS_OPTIONS = ["Not Screened", "Screened", "Rejected", "Submitted", "Interview", "Offer", "Onboarded", "On Hold", "Pool", "Dropped"];
 const JOB_TYPE_OPTIONS = ["FTE", "C2C", "C2H"];
 const BILLING_RATE_TYPE_OPTIONS = ["Monthly", "Hourly"];
+const DEFAULT_JOB_FILTERS = { search: "", statusFilter: "active", clientFilter: "all" };
 const JOB_STATUS_OPTIONS = ["DRAFT", "ACTIVE", "PAUSED", "ON_HOLD", "FILLED", "CLOSED", "CANCELLED", "ARCHIVED"];
 const JOB_PRIORITY_OPTIONS = ["CRITICAL", "HIGH", "NORMAL", "LOW"];
 const JOB_TIME_ZONE_OPTIONS = [
@@ -446,9 +447,7 @@ const ui = {
   jobs: {
     mode: "list",
     createStep: 1,
-    search: "",
-    statusFilter: "all",
-    clientFilter: "all",
+    ...DEFAULT_JOB_FILTERS,
     draft: createJobDraft(),
     insights: null,
     insightsLoading: false,
@@ -883,11 +882,11 @@ function onSectionClick(event) {
     return;
   }
 
-  if (action === "clear-job-filters") {
+  if (action === "clear-job-filters" || action === "show-all-jobs") {
     ui.search = "";
-    ui.jobs.search = "";
-    ui.jobs.statusFilter = "all";
-    ui.jobs.clientFilter = "all";
+    if (el.searchInput) el.searchInput.value = "";
+    Object.assign(ui.jobs, DEFAULT_JOB_FILTERS);
+    if (action === "show-all-jobs") ui.jobs.statusFilter = "all";
     renderSection();
     return;
   }
@@ -5457,12 +5456,11 @@ function renderJobsListSection() {
   const activeJobs = jobsBeforeListFilters.filter((job) => normalizeJobStatus(job.status) === "ACTIVE").length;
   const openOpenings = jobsBeforeListFilters.reduce((total, job) => total + (normalizeJobStatus(job.status) === "ACTIVE" ? Number(job.openings || 0) : 0), 0);
   const sharedJobs = jobsBeforeListFilters.filter(isSharedRequirement).length;
-  const hasLocalJobListFilters = Boolean(
-    String(ui.jobs.search || "").trim() ||
-    String(ui.jobs.statusFilter || "all").toLowerCase() !== "all" ||
-    String(ui.jobs.clientFilter || "all") !== "all"
-  );
-  const hasJobListFilters = hasLocalJobListFilters || Boolean(String(ui.search || "").trim());
+  const hasSearchOrClient = Boolean(String(ui.jobs.search || "").trim() || String(ui.search || "").trim() ||
+    ui.jobs.clientFilter !== DEFAULT_JOB_FILTERS.clientFilter);
+  const hasJobListFilters = hasSearchOrClient || ui.jobs.statusFilter !== "all";
+  const defaultView = !hasSearchOrClient && ui.jobs.statusFilter === DEFAULT_JOB_FILTERS.statusFilter;
+  const noJobsYet = !jobsBeforeListFilters.length && !hasSearchOrClient && ui.period === "all";
   const jobCountLabel = `${jobs.length} of ${jobsBeforeListFilters.length} job${jobsBeforeListFilters.length === 1 ? "" : "s"}`;
   const canChangeStatus = canManageRequirements();
   const canDeletePermanently = canCurrentUserAccessFounderWorkspace();
@@ -5481,10 +5479,12 @@ function renderJobsListSection() {
         <div>
           <p class="workspace-kicker">Hiring workspace</p>
           <h2 class="panel-title">Jobs</h2>
-          <p class="panel-subtitle">Showing ${jobCountLabel}${hasJobListFilters ? " after filters" : ""}. Keep every requirement owned, visible, and ready to move.</p>
+          <p class="panel-subtitle">Showing ${jobCountLabel}${defaultView ? " · Active across all clients" : hasJobListFilters ? " after filters" : ""}.</p>
         </div>
         <div class="table-actions">
-          ${hasJobListFilters ? '<button class="tool-btn" type="button" data-action="clear-job-filters">Clear filters</button>' : ""}
+          ${defaultView
+            ? '<button class="tool-btn" type="button" data-action="show-all-jobs">Show all jobs</button>'
+            : '<button class="tool-btn" type="button" data-action="clear-job-filters">Reset filters</button>'}
           <button class="tool-btn jobs-create-btn" type="button" data-action="create-job">+ Create Job</button>
         </div>
       </div>
@@ -5502,18 +5502,18 @@ function renderJobsListSection() {
           value="${escapeHtml(ui.jobs.search)}"
           placeholder="Search jobs..."
         />
-        <select data-action="jobs-status-filter">
+        <select data-action="jobs-status-filter" aria-label="Job status">
           ${["all", "active", "draft", "paused", "on_hold", "filled", "closed", "cancelled", "archived"]
             .map(
               (value) =>
                 `<option value="${value}" ${ui.jobs.statusFilter === value ? "selected" : ""}>${
-                  value === "all" ? "All status" : displayJobStatus(value)
+                  value === "all" ? "All statuses" : displayJobStatus(value)
                 }</option>`
             )
             .join("")}
         </select>
-        <select data-action="jobs-client-filter">
-          <option value="all">All clients</option>
+        <select data-action="jobs-client-filter" aria-label="Client">
+          <option value="all" ${ui.jobs.clientFilter === "all" ? "selected" : ""}>All clients</option>
           ${state.clients
             .map(
               (client) =>
@@ -5595,10 +5595,10 @@ function renderJobsListSection() {
       `
           : `
         <div class="jobs-empty">
-          <h3>${hasJobListFilters ? "No jobs match these filters" : "No jobs yet"}</h3>
-          <p class="panel-subtitle">${hasJobListFilters ? jobsBeforeListFilters.length ? `${jobsBeforeListFilters.length} accessible job${jobsBeforeListFilters.length === 1 ? " is" : "s are"} currently hidden by the selected filters.` : "Clear filters or change your search to see available jobs." : "Create a job to start matching candidates."}</p>
+          <h3>${noJobsYet ? "No jobs yet" : defaultView ? "No active jobs" : "No jobs match these filters"}</h3>
+          <p class="panel-subtitle">${noJobsYet ? "Create a job to start matching candidates." : jobsBeforeListFilters.length ? `${jobsBeforeListFilters.length} accessible job${jobsBeforeListFilters.length === 1 ? " is" : "s are"} currently hidden by the selected filters.` : "Change your search or time period to see available jobs."}</p>
           <div class="table-actions jobs-empty-actions">
-            ${hasJobListFilters ? '<button class="tool-btn" type="button" data-action="clear-job-filters">Show all jobs</button>' : ""}
+            ${hasJobListFilters && !defaultView ? '<button class="tool-btn" type="button" data-action="show-all-jobs">Show all jobs</button>' : ""}
             <button class="tool-btn jobs-create-btn" type="button" data-action="create-job">Create Job</button>
           </div>
         </div>
@@ -13286,8 +13286,8 @@ function filteredUsers() {
 function filteredJobs(options = {}) {
   const includeJobsFilters = Boolean(options.includeJobsFilters);
   const localSearch = String(ui.jobs.search || "").trim().toLowerCase();
-  const statusFilter = String(ui.jobs.statusFilter || "all").toLowerCase();
-  const clientFilter = String(ui.jobs.clientFilter || "all");
+  const statusFilter = String(ui.jobs.statusFilter || DEFAULT_JOB_FILTERS.statusFilter).toLowerCase();
+  const clientFilter = String(ui.jobs.clientFilter || DEFAULT_JOB_FILTERS.clientFilter);
 
   return state.jobs.filter((item) => {
     if (!inSelectedPeriod(item.createdAt)) return false;
@@ -15919,6 +15919,7 @@ async function onLoginSubmit(event) {
     ui.mockIngestion = null;
     ui.driveDiscoveryEnabled = false;
     ui.drivePreview = { loading: false, folders: null, error: "" };
+    Object.assign(ui.jobs, DEFAULT_JOB_FILTERS);
     auth.token = String(payload.token);
     auth.user = normalizeAuthUser(payload.user);
     auth.isChecking = false;
