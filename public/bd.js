@@ -139,6 +139,9 @@
       const next = s.nextTasks.get(task.accountId);
       if (!next || task.dueDate < next.dueDate) s.nextTasks.set(task.accountId, task);
     }
+    for (const agreement of data.agreements || []) {
+      if ((s.lastActivity.get(agreement.accountId) || "") < agreement.updatedAt) s.lastActivity.set(agreement.accountId, agreement.updatedAt);
+    }
     for (const job of data.requirements) {
       for (const date of [job.createdAt, job.openedAt, job.lastSubmissionAt, job.closedAt]) {
         if (date && (!s.lastActivity.get(job.accountId) || Date.parse(date) > Date.parse(s.lastActivity.get(job.accountId)))) s.lastActivity.set(job.accountId, date);
@@ -166,6 +169,8 @@
       accounts: own.filter(a => inPeriod(session.lastActivity.get(a.id), f.period)),
       prospects: own.filter(a => !a.clientId && !["Lost", "Dormant"].includes(a.stage) && inPeriod(a.createdAt, f.period)),
       onboarded: own.filter(a => a.clientId && inPeriod(a.onboardedAt, f.period)),
+      agreements: (data.agreements || []).filter(item => visible(item) &&
+        inPeriod(["Submitted", "Awaiting signature"].includes(item.state) ? item.updatedAt : item.expiryDate, f.period)),
       tasks, jobs, renewals
     };
   }
@@ -266,7 +271,17 @@
         dateText(r.endDate), r.count, button("task", "Add task", "plus", r.accountId)]), noRows("No renewals due soon"));
   }
 
-  const listRenderers = { accounts: accountTable, tasks: tasksTable, jobs: jobTable, delivery: rows => jobTable(rows, true), renewals: renewalTable };
+  function agreementTable(rows) {
+    const tone = { Expired: "red", Expiring: "gold", Active: "teal", Scheduled: "blue", Terminated: "slate", Declined: "slate" };
+    return table("Client agreements", ["Agreement", "Status", "Expiry", "Terms", "Documents", "Action"], rows.map(a => [
+      `<strong>${esc(a.title)}</strong>${muted(a.kind + " · " + accountName(a.accountId))}`,
+      badge(a.state, tone[a.state] || "violet"), dateText(a.expiryDate),
+      esc([a.engagementModel, a.paymentTerms].filter(Boolean).join(" · ") || "—"),
+      esc(a.documents.length), link("agreements", "View agreements", a.accountId)
+    ]), noRows("No agreements in this list"));
+  }
+
+  const listRenderers = { agreements: agreementTable, accounts: accountTable, tasks: tasksTable, jobs: jobTable, delivery: rows => jobTable(rows, true), renewals: renewalTable };
   function drill(title, type, rows) {
     const key = session.details.length;
     session.details.push({ title, type, rows });
@@ -302,7 +317,7 @@
       metric("Missing information", "bell", "red", "jobs", jobs.filter(j => j.issue || j.status === "UNLINKED")));
   }
 
-  function daily({ accounts, tasks, jobs, renewals }) {
+  function daily({ accounts, tasks, jobs, renewals, agreements }) {
     const settings = session.data.settings;
     const stale = accounts.filter(a => a.clientId && a.stage !== "Lost" && dormant(a));
     const queues = [
@@ -311,7 +326,11 @@
       ["Missing requirement details", "note", "gold", "jobs", jobs.filter(j => j.issue || j.status === "UNLINKED")],
       [`No first submission · ${settings.submissionHours}h+`, "role", "red", "delivery", jobs.filter(lateSubmission)],
       [`Feedback overdue · ${settings.feedbackHours}h+`, "feedback", "red", "delivery", jobs.filter(lateFeedback)],
-      [`Renewals · next ${settings.renewalDays} days`, "flag", "blue", "renewals", renewals],
+      ["Awaiting signature or registration", "note", "violet", "agreements",
+        agreements.filter(a => a.state === "Awaiting signature" || a.state === "Submitted")],
+      [`Agreements expiring · next ${settings.renewalDays} days`, "bell", "gold", "agreements", agreements.filter(a => a.state === "Expiring")],
+      ["Expired agreements", "clock", "red", "agreements", agreements.filter(a => a.state === "Expired")],
+      [`Deployments ending · next ${settings.renewalDays} days`, "flag", "blue", "renewals", renewals],
       [`Dormant clients · marked or ${settings.dormantDays}d idle`, "company", "slate", "accounts", stale]
     ];
     return panel("Daily action centre", `<div class="bd-queue">${queues.map(([label, glyph, tone, type, rows]) =>
@@ -339,8 +358,16 @@
       metric("Business generated", "chart", "teal", "accounts", accounts.filter(a => a.stage === "Business generated"))
     );
     const help = muted(`Active clients exclude lost and dormant accounts, including accounts with no activity for ${session.data.settings.dormantDays}+ days.` +
-      (session.filters.period ? " The period applies to prospect creation, client onboarding, latest account activity, task and renewal due dates, and requirement opening or draft dates." : ""));
-    return `${summary}${help}<div class="bd-split">${daily(rows)}${pipeline}</div>
+      (session.filters.period ? " The period applies to prospect creation, client onboarding, latest account activity, task and renewal due dates, requirement opening or draft dates, and agreement expiry or pending update dates." : ""));
+    const progress = window.AgodlyBDPerformance?.overview(session.data);
+    const overview = `<div class="bd-management">
+      <button type="button" ${action("navigate", "bd-performance")}>
+        ${icon("flag")}<span>Target achievement ${muted([session.data.canAssign ? "Team" : "Personal", progress?.detail || "View this month"].join(" · "))}</span>
+        <strong>${esc(progress?.value || "—")}</strong>${icon("right")}</button>
+      <button type="button" ${action("navigate", "bd-analytics")}>
+        ${icon("chart")}<span>Business analytics ${muted("Compare acquisition, hiring demand and fulfilment")}</span>${icon("right")}</button>
+    </div>`;
+    return `${overview}${summary}${help}<div class="bd-split">${daily(rows)}${pipeline}</div>
       ${panel("Delivery", deliveryMetrics(jobs), link("navigate", "View delivery", "bd-delivery"))}`;
   }
 
@@ -419,6 +446,12 @@
     const jobs = data.requirements.filter(byAccount(a.id));
     const placements = data.placements?.find(byAccount(a.id));
     const contracts = data.renewals.filter(byAccount(a.id));
+    const agreements = (data.agreements || []).filter(byAccount(a.id));
+    const contribution = data.canConfigure && a.clientId && session.clientContribution?.(a.clientId);
+    const revisions = agreements.flatMap(item => [...item.history, item].map(version => ({
+      kind: version.kind, actorName: version.updatedBy, createdAt: version.updatedAt,
+      text: [version.title, version.status, "Version " + version.version].join(" · ")
+    })));
     const people = a.contacts.map(c => `<div class="bd-contact">
       <div><strong>${esc(c.name)}</strong> ${c.decisionMaker ? badge("Decision maker", "teal") : ""}
       ${muted([c.title, c.email, c.phone].filter(Boolean).join(" · "))}</div>
@@ -432,13 +465,18 @@
       <div class="bd-actions">${button("task", "Add task", "plus", a.id, "bd-primary")}
         ${button("meeting", "Schedule meeting", "calendar", a.id)}${button("note", "Add note", "note", a.id)}
         ${a.clientId ? button("draft", "New JD draft", "role", a.id) : ""}</div>
+      ${contribution ? panel("Client contribution", facts([["Recognised revenue", contribution.revenue],
+        ["Company revenue share", contribution.share], ["Gross margin", contribution.margin]]),
+        link("navigateRevenue", "Open Revenue", a.clientId), contribution.label + " · CEO and MD only") : ""}
       ${panel("Contacts", people || muted("No contacts added."), link("contact", "Add contact", a.id))}
+      ${panel("Agreements & documents", agreements.length ? agreementTable(agreements) : muted("No agreements or vendor registrations recorded."),
+        link("agreements", agreements.length ? "Manage" : "Add agreement", a.id))}
       ${panel("Tasks & meetings", tasks.length ? tasksTable(tasks) : muted("No tasks scheduled."))}
       ${panel("Requirements", jobs.length ? jobTable(jobs) : muted(a.clientId ? "No requirements yet." : "Onboard this account to create a JD draft."))}
       ${placements ? panel("Placement history", facts([["Active contracts", placements.activeContracts],
         ["Closed contracts", placements.closedContracts], ["FTE placements", placements.fte]]) +
         (contracts.length ? renewalTable(contracts) : ""), "", "Recorded placements across all periods. Upcoming end dates are shown when available.") : ""}
-      ${panel("Activity timeline", timeline(data.events.filter(byAccount(a.id))))}`, true);
+      ${panel("Activity timeline", timeline([...data.events.filter(byAccount(a.id)), ...revisions]))}`, true);
     modal.dataset.account = a.id;
   }
 
@@ -610,6 +648,8 @@
     switch (bd) {
       case "close": return modal.close();
       case "navigate": return session.navigate(key);
+      case "agreements": return session.navigate("bd-agreements", key);
+      case "navigateRevenue": return session.navigate("revenue", key);
       case "scrollLeft":
       case "scrollRight": {
         const board = session.view.querySelector(".bd-board");
@@ -771,10 +811,10 @@
     session = null;
   }
 
-  function mount({ root, section, user, request, navigate }) {
+  function mount({ root, section, user, request, navigate, clientContribution }) {
     if (session?.root === root && session.user.id === user.id && session.user.role === user.role && session.section === section && root.contains(session.shell)) {
       // The parent re-renders on sync. Keep active dialogs, filters and keyboard focus.
-      Object.assign(session, { user, request, navigate });
+      Object.assign(session, { user, request, navigate, clientContribution });
       return;
     }
     unmount();
@@ -782,7 +822,7 @@
     shell.className = "bd-workspace bd-stack";
     shell.innerHTML = `<div role="status" hidden></div><div class="bd-stack">${empty("Loading business development…")}</div>`;
     root.replaceChildren(shell);
-    const s = { root, section, user, request, navigate, shell, view: shell.lastElementChild, notice: shell.firstElementChild,
+    const s = { root, section, user, request, navigate, clientContribution, shell, view: shell.lastElementChild, notice: shell.firstElementChild,
       filters: cleanFilters(), token: 0 };
     session = s;
     shell.addEventListener("click", onAction);

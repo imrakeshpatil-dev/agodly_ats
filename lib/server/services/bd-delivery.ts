@@ -13,6 +13,10 @@ type Summary = {
   title: string;
   status: string;
   openings: number;
+  jobType: string;
+  countsAsDemand: boolean;
+  requiredSkills: string[];
+  joinDates: string[];
   createdAt: string;
   openedAt: string | null;
   closedAt: string | null;
@@ -76,6 +80,8 @@ export async function unlinkedBDRequirements(tx: Tx, accountIds: Map<string, str
       id: "sheet:" + source.reqId, accountId, reference: source.reqId,
       title: str(row[2]).slice(0, 140) || "Missing role", status: "UNLINKED",
       openings: Number.isSafeInteger(seats) && seats > 0 ? seats : 0,
+      countsAsDemand: false, jobType: /^(C2C|C2H|FTE)$/i.test(str(row[4])) ? str(row[4]).toUpperCase() : "",
+      requiredSkills: str(row[3]) ? [str(row[3]).slice(0,80)] : [], joinDates: [],
       createdAt: source.createdAt.toISOString(), openedAt: null, closedAt: null,
       issue: problems.join(" · ") || source.issue || "Review unlinked requirement", source: "Google Sheets", ...emptyTotals
     });
@@ -150,7 +156,7 @@ export async function bdDelivery(
     where: { clientId: { in: [...accountIds.keys()] } },
     select: {
       id: true, title: true, clientId: true, referenceNo: true, openings: true, status: true,
-      visibilityScope: true, jobType: true, openedAt: true, approvedAt: true, createdAt: true,
+      visibilityScope: true, jobType: true, requiredSkills: true, openedAt: true, approvedAt: true, createdAt: true,
       closedAt: true, archivedAt: true, sheetSource: { select: { reqId: true, issue: true } },
       requirementSubmissions: { select: { candidateId: true, submittedAt: true } }
     }
@@ -158,10 +164,11 @@ export async function bdDelivery(
   const stats = new Map(jobs.map(job => [job.id, {
     job, shared: job.visibilityScope === "RECRUITMENT_TEAM",
     submitted: new Map<string, string>(), interviewed: new Set<string>(), offered: new Set<string>(),
-    joined: new Set<string>(), onboarding: new Set<string>(), placements: new Set<string>(),
+    joined: new Map<string,string>(), onboarding: new Map<string,string>(), placements: new Set<string>(),
     withdrawn: new Set<string>(), feedback: [] as Feedback[]
   }]));
-  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Kolkata" }).format(new Date());
+  const ist = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Kolkata" });
+  const today = ist.format(new Date());
   const { candidates, active } = await candidateIndex(tx);
   const linked = (row: Row) => {
     const entry = stats.get(str(row.jobId));
@@ -185,7 +192,10 @@ export async function bdDelivery(
       if (!entry.shared && row.newStage === "Submitted") first(entry.submitted, id, at);
       if (row.newStage === "Interview") entry.interviewed.add(id);
       if (row.newStage === "Offer") entry.offered.add(id);
-      if (row.newStage === "Onboarded" && at && day(at) <= today) entry.onboarding.add(id);
+      if (row.newStage === "Onboarded" && at) {
+        const joiningDay = ist.format(new Date(at));
+        if (joiningDay <= today) first(entry.onboarding, id, joiningDay);
+      }
     }
     for (const row of rows(JSON.parse(candidate.submissions || "[]"))) {
       const entry = linked(row);
@@ -220,7 +230,7 @@ export async function bdDelivery(
     if (!start || start > today || (contract && placement.billingStatus === "Not Started")) continue;
     const endDate = day(placement.closureDate || placement.projectEndDate || placement.endDate);
     if (contract && endDate && endDate < start) continue;
-    entry?.joined.add(candidate.id);
+    if (entry) first(entry.joined, candidate.id, start);
     const jobId = entry?.job.id || null;
     const summary = placements.find(item => item.accountId === accountId)!;
     const identity = JSON.stringify([accountId,jobId,candidate.id,start,contract]);
@@ -250,7 +260,7 @@ export async function bdDelivery(
   }
   for (const entry of stats.values()) {
     const { job, submitted, interviewed, offered, joined, onboarding, withdrawn, feedback } = entry;
-    for (const id of onboarding) if (!entry.placements.has(id)) joined.add(id);
+    for (const [id, at] of onboarding) if (!entry.placements.has(id)) joined.set(id, at);
     for (const id of withdrawn) {
       submitted.delete(id);
       interviewed.delete(id);
@@ -264,6 +274,12 @@ export async function bdDelivery(
     requirements.push({
       id: job.id, accountId: accountIds.get(job.clientId!)!, reference: sheet?.reqId || job.referenceNo || "",
       title: job.title, status: job.status, openings: job.openings,
+      // A shared draft can be archived without ever receiving approval.
+      // Legacy non-shared jobs may have no recorded opening timestamp.
+      countsAsDemand: job.status !== "DRAFT" && Boolean(job.openedAt || job.approvedAt ||
+        (!entry.shared && job.status !== "CANCELLED")),
+      jobType: job.jobType || "", joinDates: [...joined.values()].sort(),
+      requiredSkills: Array.isArray(job.requiredSkills) ? job.requiredSkills.map(str).filter(Boolean) : [],
       createdAt: job.createdAt.toISOString(), openedAt: (job.openedAt || job.approvedAt)?.toISOString() || null,
       closedAt: (job.closedAt || job.archivedAt)?.toISOString() || null,
       submissions: submitted.size, interviews: interviewed.size, offers: offered.size, joins: joined.size,

@@ -322,3 +322,28 @@
   .bd-workspace .bd-facts { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .bd-workspace .bd-dialog :is(input,select,textarea) { font-size: 16px; }
 }
+
+/* The current target scope stays explicit alongside filtered operating counts. */
+.bd-workspace .bd-management {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,320px),1fr));
+  gap: var(--bd-space);
+}
+.bd-workspace .bd-management button {
+  display: flex;
+  gap: .8rem;
+  align-items: center;
+  padding: .9rem 1rem;
+  border-radius: var(--bd-radius);
+  background: linear-gradient(115deg,#15324c, var(--bd-surface));
+  border: 1px solid #305274;
+  text-align: left;
+  font: 600 1.06rem/1.4 "Outfit",sans-serif;
+  color: #e5f4ff;
+}
+.bd-workspace .bd-management button:hover { border-color: var(--bd-accent); }
+.bd-workspace .bd-management .bd-icon { color: #85c6ff; flex-shrink: 0; }
+.bd-workspace .bd-management span { flex: 1; }
+.bd-workspace .bd-management strong { color: #61e2c5; font-size: 1.55rem; }
+.bd-workspace .bd-management small { font: 500 .78rem/1.45 "Manrope",sans-serif; }
+.nav-btn[data-section^="bd-"] .nav-label { white-space: normal; line-height: 1.32; }

@@ -4,6 +4,9 @@ import { z } from "zod";
 import { AppError } from "../middleware/error.middleware";
 import { isBDRole, type AuthUser } from "./auth.service";
 import { bdDelivery, unlinkedBDRequirements } from "./bd-delivery";
+import { bdAgreements } from "./bd-agreements";
+import { ownerAt } from "./bd-owner";
+import { bdPerformance } from "./bd-performance";
 import { clientLinks, clientKey } from "./client-aliases";
 import { jobService } from "./job.service";
 import { prisma } from "./prisma.service";
@@ -70,11 +73,12 @@ interface Account {
 interface Activity {
   id: string; accountId: string; actorId: string; actorName: string; kind: string;
   text: string; createdAt: string; jobId?: string; outcome?: string;
+  ownerId?: string; previousOwnerId?: string; fromStage?: string; toStage?: string; lostReason?: string;
 }
 type Task = Extract<Command, { action: "task" }>;
 interface State {
   accounts: Account[];
-  tasks: (Omit<Task,"action"> & { id: string; createdAt: string; completedAt: string | null })[];
+  tasks: (Omit<Task,"action"> & { id: string; createdAt: string; completedAt: string | null; completedOwnerId?: string })[];
   events: Activity[];
   settings: { submissionHours: number; feedbackHours: number; dormantDays: number; renewalDays: number };
 }
@@ -164,8 +168,10 @@ async function checkCompany(tx: Prisma.TransactionClient, accounts: Map<string, 
 async function apply(tx: Prisma.TransactionClient, app: AppState, state: State, accounts: Map<string, Account>,
   actor: AuthUser, access: ReturnType<typeof directory>, cmd: Command) {
   const now = new Date().toISOString();
-  const log = (accountId: string, kind: string, text: string, jobId?: string, outcome?: string) =>
-    state.events.push({ id: randomUUID(), accountId, actorId: actor.id, actorName: actor.name, kind, text, createdAt: now, jobId, outcome });
+  const log = (accountId: string, kind: string, text: string, jobId?: string, outcome?: string,
+    transition?: Pick<Activity, "previousOwnerId" | "fromStage" | "toStage" | "lostReason">) =>
+    state.events.push({ id: randomUUID(), accountId, actorId: actor.id, actorName: actor.name, kind, text,
+      createdAt: now, jobId, outcome, ownerId: accounts.get(accountId)?.ownerId ?? "", ...transition });
   if (cmd.action === "settings") {
     if (!access.canConfigure) forbidden();
     state.settings = z.object(limits).parse(cmd);
@@ -206,11 +212,13 @@ async function apply(tx: Prisma.TransactionClient, app: AppState, state: State, 
       }
       if (create || before.stage !== account.stage || before.lostReason !== account.lostReason) {
         log(account.id, create ? "Account created" : "Stage", (create ? "" : before.stage + " → ") +
-          account.stage + (account.lostReason ? " · " + account.lostReason : ""));
+          account.stage + (account.lostReason ? " · " + account.lostReason : ""), undefined, undefined,
+          { fromStage: create ? undefined : before.stage, toStage: account.stage, lostReason: account.lostReason || undefined });
       }
       if (before.ownerId !== owner) {
         const label = (id: string) => access.users.find(u => u.id === id)?.name || (id ? "Previous owner" : "Unassigned");
-        log(account.id, "Owner", label(before.ownerId) + " → " + label(owner));
+        log(account.id, "Owner", label(before.ownerId) + " → " + label(owner),
+          undefined, undefined, { previousOwnerId: before.ownerId });
       }
       if (!create) {
         const fields = (["industry","location","website","nextAction","expectedClose"] as const)
@@ -245,6 +253,7 @@ async function apply(tx: Prisma.TransactionClient, app: AppState, state: State, 
       if (!task) unavailable();
       if (!task.completedAt) {
         task.completedAt = now;
+        task.completedOwnerId = account.ownerId;
         log(account.id, "Completed", task.title);
       }
       break;
@@ -280,7 +289,11 @@ async function apply(tx: Prisma.TransactionClient, app: AppState, state: State, 
 
 export async function businessDevelopment(actor: AuthUser, body?: unknown) {
   if (!executive(actor.role) && !isBDRole(actor.role)) forbidden();
-  const parsed = body === undefined ? null : commands.safeParse(body);
+  const action = body && typeof body === "object" ? (body as Row).action : undefined;
+  const saveTargets = action === "setTargets";
+  const saveAgreement = typeof action === "string" && action.startsWith("agreement");
+  // Each domain validates its own strict command after the live access check.
+  const parsed = body === undefined || saveTargets || saveAgreement ? null : commands.safeParse(body);
   if (parsed && !parsed.success) {
     const field = parsed.error.issues[0]?.path.join(" ");
     throw new AppError(field ? "Check the value for " + field + "." : "Check the fields and try again.",400);
@@ -303,11 +316,26 @@ export async function businessDevelopment(actor: AuthUser, body?: unknown) {
     const visible = [...accounts.values()].filter(access.visible);
     const ids = new Set(visible.map(a => a.id));
     const events = state.events.filter(e => ids.has(e.accountId));
-    return {
+    const delivery = await bdDelivery(tx,visible,app,events);
+    const ownership = new Map<string, Activity[]>();
+    for (const event of events) {
+      if (event.kind !== "Owner") continue;
+      const history = ownership.get(event.accountId) || [];
+      history.push(event);
+      ownership.set(event.accountId,history);
+    }
+    const snapshot = {
       accounts: visible, users: access.users, stages, settings: state.settings,
       canAssign: access.canAssign, canConfigure: access.canConfigure, events,
       tasks: state.tasks.filter(task => ids.has(task.accountId)),
-      ...await bdDelivery(tx,visible,app,events)
+      ...delivery,
+      requirements: delivery.requirements.map(job => ({
+        ...job,
+        ownerId: ownerAt(accounts.get(job.accountId)!, ownership.get(job.accountId) || [], job.createdAt)
+      }))
     };
+    const performance = await bdPerformance(tx, actor, snapshot, saveTargets ? body : undefined);
+    const agreements = await bdAgreements(tx, actor, snapshot, saveAgreement ? body : undefined);
+    return { ...snapshot, ...performance, ...agreements };
   }, { timeout: 15000 });
 }

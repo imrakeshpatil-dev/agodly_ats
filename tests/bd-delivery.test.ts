@@ -28,13 +28,14 @@ test("BD delivery scopes job metrics, unlinked sources, feedback and renewals wi
   await prisma.client.createMany({ data: clients });
   const date = (d: number) => new Date(Date.UTC(2020, 0, d)).toISOString();
   const shared = { id: "shared", clientId: "a", status: "ACTIVE", title: "Engineer", openedAt: date(1),
-    visibilityScope: "RECRUITMENT_TEAM", jobType: "C2C", minBillingRate: 890123, jdText: "Private JD" };
+    visibilityScope: "RECRUITMENT_TEAM", jobType: "C2C", requiredSkills: ["SQL", "Analytics"], minBillingRate: 890123, jdText: "Private JD" };
   await prisma.job.createMany({ data: [
     shared,
     { ...shared, id: "outside", clientId: "b", title: "Private role" },
     { ...shared, id: "legacy", visibilityScope: "DIRECT_TEAM" },
     { ...shared, id: "closed", status: "CLOSED", closedAt: date(10) },
     { ...shared, id: "draft", status: "DRAFT", openedAt: null },
+    { ...shared, id: "never-opened", status: "ARCHIVED", openedAt: null },
     { ...shared, id: "unassigned", status: "DRAFT", openedAt: null, clientId: null }
   ] });
   const row = (reqId: string, client: string, status = "Open", issue = "Check role, client, dates, seats or rate") => {
@@ -105,9 +106,15 @@ test("BD delivery scopes job metrics, unlinked sources, feedback and renewals wi
   const read = (...events: ReturnType<typeof feedback>[]) => prisma.$transaction(tx => bdDelivery(tx, accounts, app, events));
   const snapshot = await read();
   const { requirements, renewals } = snapshot;
-  assert.deepEqual(requirements.map(r => r.id).sort(), ["closed", "draft", "legacy", "shared", "sheet:REF-2", "sheet:REF-8"]);
+  assert.deepEqual(requirements.map(r => r.id).sort(), ["closed", "draft", "legacy", "never-opened", "shared", "sheet:REF-2", "sheet:REF-8"]);
   assert.doesNotMatch(JSON.stringify(snapshot), /Private|person-|890123|123890|recruiter|candidateId/);
   const actual = requirements.find(r => r.id === "shared")!;
+  assert.equal(actual.countsAsDemand, true);
+  assert.equal(requirements.find(r => r.id === "never-opened")!.countsAsDemand, false);
+  assert.equal(actual.jobType, "C2C");
+  assert.deepEqual(actual.requiredSkills, ["SQL","Analytics"]);
+  assert.deepEqual(actual.joinDates, ["2020-01-05"]);
+  assert.deepEqual(requirements.find(r => r.id === "legacy")?.joinDates, ["2020-01-03"]);
   assert.equal(actual.reference, "REF-1");
   assert.equal(actual.source, "Google Sheets");
   assert.equal(actual.issue, "Review sheet changes");

@@ -281,7 +281,16 @@ const STAGE_BADGE = {
 };
 
 const BD_ROLES = new Set(["BD Manager", "BD Executive"]);
-const BD_SECTIONS = ["bd", "bd-pipeline", "bd-clients", "bd-tasks", "bd-requirements", "bd-delivery"];
+const BD_SECTIONS = ["bd", "bd-pipeline", "bd-clients", "bd-tasks", "bd-requirements", "bd-delivery", "bd-agreements", "bd-performance", "bd-analytics"];
+const bdModules = {
+  bd: "AgodlyBD",
+  "bd-performance": "AgodlyBDPerformance",
+  "bd-agreements": "AgodlyBDAgreements",
+  "bd-analytics": "AgodlyBDAnalytics"
+};
+const bdScripts = new Map();
+let bdView;
+let bdAccountId = "";
 const USER_ROLE_OPTIONS = ["CEO", "Managing Director", "Admin", "TA Manager", "Recruiter", "Viewer", ...BD_ROLES];
 const FOUNDER_ROLES = new Set(["CEO", "Managing Director", "Admin"]);
 const RECRUITING_ROLES = new Set(["TA Manager", "Recruiter"]);
@@ -295,6 +304,9 @@ const SECTION_CONFIG = {
   "bd-tasks": { title: "Tasks & meetings" },
   "bd-requirements": { title: "Requirements" },
   "bd-delivery": { title: "Delivery" },
+  "bd-agreements": { title: "Agreements & renewals" },
+  "bd-performance": { title: "Targets & performance" },
+  "bd-analytics": { title: "Business analytics" },
   dashboard: { title: "Dashboard", entity: null },
   candidates: { title: "Candidates", entity: "candidates" },
   "candidate-pool": { title: "Candidate Pool", entity: null },
@@ -2632,11 +2644,65 @@ function renderToolbar() {
 
 // Load this workspace only after access checks. Never persist the BD
 // snapshot or its contacts to the legacy browser-state cache.
-let bdScript;
+function loadBDModule(key) {
+  const name = bdModules[key];
+  if (window[name]) return Promise.resolve(window[name]);
+  if (!bdScripts.has(key)) {
+    const script = document.createElement("script");
+    script.src = "/" + key + ".js";
+    const ready = new Promise((resolve, reject) => {
+      script.onload = () => window[name] ? resolve(window[name]) : reject();
+      script.onerror = reject;
+    });
+    bdScripts.set(key, ready.catch(error => {
+      bdScripts.delete(key);
+      script.remove();
+      throw error;
+    }));
+    document.head.appendChild(script);
+  }
+  return bdScripts.get(key);
+}
+
+function leaveBDWorkspace() {
+  bdView?.module?.unmount();
+  bdView = undefined;
+  bdAccountId = "";
+}
+
 function openBDWorkspace(section) {
   const session = auth.token;
   const root = el.sectionContainer;
-  const current = () => session === auth.token && isAuthenticated() && BD_SECTIONS.includes(ui.activeSection);
+  if (bdView?.session === session && bdView.section === section && bdView.role === auth.user.role) return;
+  const accountId = section === "bd-agreements" ? bdAccountId : "";
+  leaveBDWorkspace();
+  const view = { session, section, role: auth.user.role };
+  bdView = view;
+  const current = () => bdView === view && session === auth.token && isAuthenticated() && section === ui.activeSection;
+  const navigate = (target, id = "") => {
+    if (!current()) return;
+    if (target === "revenue") {
+      if (!canCurrentUserAccessExecutiveFinance() || !id) return;
+      ui.revenue = { period: "fytd", clientId: id, recruiter: "all", team: "all", candidateId: "all", placementType: "all", contractStatus: "all", statusBasis: "today", issue: "all", view: "overview" };
+      ui.search = "";
+      if (el.searchInput) el.searchInput.value = "";
+    }
+    bdAccountId = target === "bd-agreements" ? id : "";
+    goToSection(target);
+  };
+  // Reuse the same recognized totals as Revenue. No financial data passes
+  // through the BD endpoint, reports, stored snapshots or target calculations.
+  function clientContribution(id) {
+    if (!current() || !canCurrentUserAccessExecutiveFinance() || !id) return null;
+    const finance = getFinanceContext({ period: "fytd", ignoreFilters: true });
+    const row = finance.clients.find(client => client.key === id);
+    return {
+      label: finance.selectedPeriodLabel,
+      revenue: formatCurrency(row?.revenue ?? 0),
+      share: finance.total.revenue ? formatPercent(row?.revenueShare ?? 0) : "—",
+      margin: formatCurrency(row?.margin ?? 0)
+    };
+  }
   async function request(body) {
     if (!current()) throw new Error("Session changed.");
     const response = await fetch(buildApiUrl("/api/bd"), {
@@ -2654,25 +2720,20 @@ function openBDWorkspace(section) {
     if (!response.ok || !payload?.success) throw new Error(payload?.error?.message || "Could not load Business Development.");
     return payload.data;
   }
-  const mount = () => {
-    if (current() && section === ui.activeSection) {
-      window.AgodlyBD.mount({ root, section, user: auth.user, request, navigate: goToSection });
-    }
-  };
-  if (window.AgodlyBD) return mount();
+  const key = bdModules[section] ? section : "bd";
   root.textContent = "Loading Business Development…";
-  if (!bdScript) {
-    bdScript = new Promise((resolve, reject) => {
-      const script = document.createElement("script");
-      script.src = "/bd.js";
-      script.onload = () => window.AgodlyBD ? resolve() : reject();
-      script.onerror = reject;
-      document.head.appendChild(script);
-    });
-  }
-  bdScript.then(mount, () => {
-    bdScript = null;
-    if (current()) root.textContent = "Could not load Business Development. Select the section again to retry.";
+  // Load the overview's achievement card independently. The main workspace
+  // stays usable if a supplementary chart is temporarily unavailable.
+  const overview = section === "bd" ? loadBDModule("bd-performance").catch(() => null) : null;
+  Promise.all([loadBDModule(key), overview]).then(([module]) => {
+    if (!current()) return;
+    view.module = module;
+    return module.mount({ root, section, user: auth.user, request, navigate, accountId,
+      clientContribution: canCurrentUserAccessExecutiveFinance() ? clientContribution : null });
+  }).catch(() => {
+    if (!current()) return;
+    leaveBDWorkspace();
+    root.textContent = "Could not load Business Development. Select the section again to retry.";
   });
 }
 
@@ -2681,7 +2742,7 @@ function renderSection() {
     el.sectionContainer.classList.remove("analytics-portal");
     return openBDWorkspace(ui.activeSection);
   }
-  window.AgodlyBD?.unmount();
+  leaveBDWorkspace();
   const analyticsSections = new Set(["revenue", "recruiter-performance", "leaderboard", "team-dashboard"]);
   el.sectionContainer?.classList.toggle("analytics-portal", isAuthenticated() && analyticsSections.has(ui.activeSection));
   if (!isAuthenticated()) {
@@ -16134,7 +16195,8 @@ async function validateStoredSession() {
 }
 
 async function logoutCurrentUser() {
-  window.AgodlyBD?.reset();
+  leaveBDWorkspace();
+  for (const name of Object.values(bdModules)) window[name]?.reset();
   ui.activeSection = "dashboard";
   requirementStreamAbort?.abort();
   requirementStreamSession = "";

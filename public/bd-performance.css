@@ -1,0 +1,92 @@
+.bd-perf .bd-perf-controls,
+.bd-perf .bd-perf-window,
+.bd-perf .bd-perf-step,
+.bd-perf .bd-perf-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--bd-space);
+}
+.bd-perf .bd-perf-controls { flex-wrap: wrap; align-items: end; }
+.bd-perf .bd-perf-window { flex: 1 1 34rem; align-items: end; min-width: 0; }
+.bd-perf .bd-perf-window label { flex: 1; }
+.bd-perf .bd-perf-step {
+  justify-content: space-between;
+  text-align: center;
+  min-width: 15rem;
+  gap: .42rem;
+}
+.bd-perf .bd-perf-step small { font-size: .73rem; }
+.bd-perf .bd-perf-step button {
+  padding: .15rem .5rem;
+  min-width: 2rem;
+  font: 600 1.45rem/1.5 "Outfit", sans-serif;
+  color: var(--bd-accent);
+  text-align: center;
+  background: var(--bd-inset);
+}
+.bd-perf .bd-perf-step button:hover { background: #203b5e; }
+.bd-perf .bd-perf-summary {
+  background: linear-gradient(105deg, #153750, #10223c 62%, #112840);
+  gap: 1.25rem;
+}
+.bd-perf .bd-perf-summary h2 { margin: .25rem 0; font-size: clamp(1.1rem, 2.3cqi, 1.55rem); }
+.bd-perf .bd-perf-ring {
+  flex: none;
+  display: grid;
+  place-content: center;
+  width: 5.5rem;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: conic-gradient(#59dbbc var(--percent), #284c69 var(--percent));
+}
+.bd-perf .bd-perf-ring strong {
+  display: grid;
+  place-items: center;
+  width: 4.65rem;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #11314b;
+  font: 600 1.35rem "Outfit", sans-serif;
+}
+.bd-perf .bd-perf-cards { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: var(--bd-space); }
+.bd-perf .bd-perf-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .6rem;
+  padding: 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--bd-border);
+  background: var(--bd-surface);
+  font-weight: 650;
+}
+.bd-perf .bd-perf-card > span:not(.bd-track),
+.bd-perf .bd-perf-records li { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+.bd-perf .bd-perf-card > span > span,
+.bd-perf .bd-perf-card b { color: var(--tone); }
+.bd-perf .bd-perf-card strong { color: white; font: 600 1.85rem "Outfit", sans-serif; }
+.bd-perf .bd-perf-card:hover { border-color: var(--tone); background: #132741; }
+.bd-perf .bd-perf-card .bd-track { margin-top: .2rem; }
+.bd-perf .bd-perf-caption { max-width: 96ch; }
+.bd-perf .bd-perf-records { list-style: none; }
+.bd-perf .bd-perf-records li { padding-block: .75rem; }
+.bd-perf .bd-perf-records li + li { border-top: 1px solid var(--bd-border); }
+.bd-perf .bd-perf-records li > div:last-child { min-width: 6.4rem; text-align: right; }
+.bd-perf td span { color: var(--bd-muted); }
+.bd-perf td:not(:first-child) { white-space: nowrap; }
+@container bd (max-width: 780px) {
+  .bd-perf .bd-perf-cards { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .bd-perf .bd-perf-window { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .bd-perf .bd-perf-step { grid-column: 1 / -1; min-width: 0; }
+}
+@container bd (max-width: 445px) {
+  .bd-perf .bd-perf-cards { gap: .55rem; }
+  .bd-perf .bd-perf-card { padding: .7rem; font-size: .8rem; }
+  .bd-perf .bd-perf-card small { font-size: .72rem; }
+  .bd-perf .bd-perf-card > span:last-child { flex-wrap: wrap; }
+  .bd-perf .bd-perf-summary { gap: .8rem; }
+  .bd-perf .bd-perf-ring { width: 4.25rem; }
+  .bd-perf .bd-perf-ring strong { width: 3.6rem; font-size: 1.05rem; }
+}
+@container bd (max-width: 320px) {
+  .bd-perf .bd-perf-cards, .bd-perf .bd-perf-window { grid-template-columns: minmax(0,1fr); }
+}

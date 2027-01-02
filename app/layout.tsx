@@ -3,6 +3,9 @@ import type { ReactNode } from "react";
 
 import "../styles.css";
 import "../public/bd.css";
+import "../public/bd-agreements.css";
+import "../public/bd-performance.css";
+import "../public/bd-analytics.css";
 
 export const metadata: Metadata = {
   title: "Agodly ATS",

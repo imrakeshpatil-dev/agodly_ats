@@ -1,0 +1,44 @@
+.ag-register .ag-filters { grid-template-columns: minmax(0, 1.35fr) repeat(2, minmax(0, 1fr)) auto; }
+.ag-register .bd-metric[aria-pressed=true] { border-color: var(--tone); }
+.ag-register .bd-metric strong { color: var(--tone); }
+.ag-register .ag-entry {
+  display: grid;
+  grid-template-columns: minmax(0,1.6fr) minmax(9rem,auto) 7rem 7rem minmax(0,1fr) minmax(10rem,1fr);
+  gap: 1rem;
+  align-items: center;
+  padding: 1rem .25rem;
+  border-top: 1px solid var(--bd-border);
+  font-size: .83rem;
+}
+.ag-register .ag-entry:last-child { padding-bottom: .2rem; }
+.ag-register h3 { margin: .24rem 0; }
+.ag-register .ag-entry .bd-actions { justify-content: flex-end; column-gap: .9rem; }
+.ag-register .ag-entry .bd-badge + small { margin-top: .28rem; }
+.ag-register .ag-when { color: var(--tone); }
+.ag-register .ag-docs { display: grid; gap: .4rem; min-width: 0; }
+.ag-register .ag-docs a { color: #8fc9ff; text-underline-offset: .22em; }
+.ag-register .ag-docs a:hover { color: #ceebff; }
+.ag-register .ag-doc-row {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) minmax(0,1.45fr) auto;
+  gap: .7rem;
+  align-items: end;
+}
+.ag-register .ag-doc-row .bd-button { min-height: var(--control-height,40px); }
+.ag-register input:read-only { color: var(--bd-muted); }
+.ag-register select:disabled { opacity: .75; }
+@container bd (max-width: 995px) {
+  .ag-register .ag-entry { grid-template-columns: minmax(0,1fr) minmax(9rem,auto) 7rem 7rem; }
+  .ag-register .ag-docs { grid-column: 1 / 3; }
+  .ag-register .ag-entry .bd-actions { grid-column: 3 / -1; }
+}
+@container bd (max-width: 760px) {
+  .ag-register .ag-filters { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .ag-register .ag-entry { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+  .ag-register .ag-entry .bd-actions, .ag-register .ag-docs { grid-column: 1 / -1; justify-content: start; }
+  .ag-register .ag-entry .bd-badge { white-space: normal; }
+}
+@media (max-width: 540px) {
+  .ag-register .ag-doc-row { grid-template-columns: minmax(0,1fr); }
+  .ag-register .ag-doc-row .bd-button { justify-self: start; min-height: 1.6rem; }
+}

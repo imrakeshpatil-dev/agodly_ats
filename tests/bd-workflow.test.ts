@@ -203,4 +203,75 @@ test("BD account lifecycle, access controls and management handoff", async t => 
     assert.deepEqual(await prisma.requirementSubmission.findFirstOrThrow(),expected);
     assert.equal(network.mock.callCount(),0);
   });
+
+  await t.test("targets, approved demand and Drive references respect live membership without changing recruitment", async () => {
+    const snapshot = () => prisma.runtimeState.findMany({
+      where: { key: { in: ["app-state","candidate-store","sheet-intake:client-links"] } }, orderBy: {key:"asc"}
+    });
+    const before = await snapshot();
+    const job = await prisma.job.findFirstOrThrow();
+    const submission = await prisma.requirementSubmission.findFirstOrThrow();
+    const target = {
+      action: "setTargets", ownerId:"a", period:"month", start:"2027-01-01", revision:0,
+      goals:{ prospects:10, meetings:4, clients:2, requirements:3, closures:1, reactivations:null }
+    };
+    const agreement = {
+      action:"agreementSave", accountId, title:"Sample terms", kind:"MSA", status:"Signed",
+      startDate:"2026-04-01",expiryDate:"2027-03-31", paymentTerms:"Net 30",engagementModel:"Mixed",
+      documents:[{title:"Signed copy",url:"https://drive.google.com/file/d/examplefile000123/view?usp=sharing"}]
+    };
+    for (const role of ["admin","rec","read","ta"]) {
+      await call(role,target,403);
+      await call(role,agreement,403);
+    }
+    await call("a",target,403);
+    await call("lead",{...target,ownerId:"b"},403);
+    await call("lead",{...target,ownerId:"lead"},403);
+    await call("lead",{...target,ownerId:"outsider"},403);
+    await call("lead",{...target,period:"year"},400);
+    assert.equal((await call("lead",target)).targets.length,1);
+    await call("ceo",target,409);
+    const monthly=await call("a");
+    assert.equal(monthly.targets[0].revision,1);
+    assert.equal((await call("b")).targets.length,0);
+    await call("ceo",{...target,start:"2026-04-01",period:"year"});
+    assert.equal((await call("a")).targets.length,2);
+    await call("b",agreement,404);
+    await call("outsider",agreement,404);
+    await call("a",{...agreement,ownerId:"b"},400);
+    await call("a",{...agreement,action:"agreementRemove"},400);
+    await call("a",{...agreement,documents:[{title:"External",url:"https://example.test/document"}]},400);
+    const saved = (await call("a",agreement)).agreements[0];
+    assert.equal(saved.documents[0].url,"https://drive.google.com/file/d/examplefile000123/view");
+    assert.equal((await call("lead")).agreements[0].id,saved.id);
+    await call("a",agreement,409);
+    const renewal = {...agreement,agreementId:saved.id,version:1,action:"agreementRenew",expiryDate:"2028-03-31",documents:[]};
+    await call("b",{...renewal,accountId:id},404);
+    await call("outsider",renewal,404);
+    const next=(await call("md",renewal)).agreements[0];
+    await call("a",renewal,409);
+    assert.equal(next.history.length,1);
+    assert.equal(next.history[0].expiryDate,"2027-03-31");
+    assert.equal(next.version,2);
+    assert.doesNotMatch(JSON.stringify(next),/examplefile000123/);
+    assert.deepEqual(await snapshot(),before);
+    const achievements=(await call("ceo")).achievements;
+    assert.deepEqual(achievements.filter(a=>a.accountId===id).map(a=>[a.ownerId,a.metric]).sort(), [
+      ["a","meetings"],["a","prospects"],["b","clients"],["b","requirements"]
+    ]);
+    assert.equal(achievements.filter(a=>a.accountId===accountId).length,0);
+    await call("md",{...assign,ownerId:"outsider"});
+    for (const who of ["lead","a","b"]) {
+      assert.doesNotMatch(JSON.stringify(await call(who)),/Sample terms|examplefile000123/);
+    }
+    assert.equal((await call("outsider")).agreements[0].version,2);
+    await call("md",{...assign,accountId:id,ownerId:"a"});
+    const reassigned=await call("md");
+    assert.equal(reassigned.requirements.find(r=>r.id===job.id)?.ownerId,"b");
+    assert.deepEqual(reassigned.achievements,achievements);
+    assert.deepEqual(await prisma.job.findFirstOrThrow(),job);
+    assert.deepEqual(await prisma.requirementSubmission.findFirstOrThrow(),submission);
+    assert.deepEqual(await snapshot(),before);
+    assert.equal(network.mock.callCount(),0);
+  });
 });
