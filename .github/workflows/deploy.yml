@@ -22,6 +22,7 @@ on:
           - rollback-check
           - verify-shared-requirements
           - verify-sheet-intake
+          - merge-approved-alias
 
 concurrency:
   group: production-deploy
@@ -89,7 +90,7 @@ jobs:
             curl -fsS http://127.0.0.1:3000/ready
 
   backup:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.operation == 'backup' || inputs.operation == 'deploy'))
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.operation == 'backup' || inputs.operation == 'deploy' || (github.ref == 'refs/heads/main' && inputs.operation == 'merge-approved-alias')))
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -219,6 +220,39 @@ jobs:
               cd ~/htdocs/admin.agodly.com
               node_modules/.bin/tsx scripts/requirements-sheet.ts --link-clients
             fi
+
+  merge-approved-alias:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'merge-approved-alias'
+    needs: backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate and consolidate the existing approved alias on the ATS host
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          script_stop: true
+          script: |
+            set -e
+            export NVM_DIR="$HOME/.nvm"
+            . "$NVM_DIR/nvm.sh"
+            cd ~/htdocs/admin.agodly.com
+            test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+            node_modules/.bin/tsx scripts/merge-client-alias.ts --preview
+            sheet_start=$(date +%s)
+            (
+              set -e
+              trap 'pm2 restart agodly-ats >/dev/null' EXIT
+              pm2 stop agodly-ats
+              node scripts/backup-sqlite.mjs --require-existing | grep '^Verified SQLite backup created:' >/dev/null
+              echo "CLIENT_MERGE_BACKUP_VERIFIED"
+              node_modules/.bin/tsx scripts/merge-client-alias.ts --apply
+            )
+            curl -fsS --retry 10 --retry-delay 3 --retry-connrefused http://127.0.0.1:3000/ready >/dev/null
+            node_modules/.bin/tsx scripts/merge-client-alias.ts --verify
+            node_modules/.bin/tsx scripts/requirements-sheet.ts --verify "$sheet_start"
 
   rollback-check:
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-check'

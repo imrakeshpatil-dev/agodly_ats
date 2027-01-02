@@ -1,3 +1,4 @@
+import { currentClientId } from "../client-aliases";
 import { createHash, randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { getAIErrorCategory, type AIProvider } from "../ai/aiProvider";
@@ -74,8 +75,9 @@ async function processMessage(namespace: string, provider: AIProvider, policy: I
     await prisma.requirementEmailSource.create({ data: { ...saveSource, status: "REVIEW", reason: "No readable requirement text" } });
     return "review";
   }
-  const clientId = configuredClient
-    ? (await prisma.client.findUnique({ where: { id: configuredClient }, select: { id: true } }))?.id ?? null : null;
+  const mappedClient = await currentClientId(configuredClient);
+  const clientId = mappedClient
+    ? (await prisma.client.findUnique({ where: { id: mappedClient }, select: { id: true } }))?.id ?? null : null;
   // The subject can be the only distinction between two requests with identical boilerplate.
   const subject = stableText(message.subject).replace(/^(?:(?:re|fw|fwd)\s*:\s*)+/, "");
   const fingerprint = key("content", clientId || sender, subject, stableText(evidenceText));

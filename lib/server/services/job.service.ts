@@ -1,3 +1,4 @@
+import { currentClientId } from "./client-aliases";
 import type { Job, Prisma } from "@prisma/client";
 
 import { AppError } from "../middleware/error.middleware";
@@ -134,6 +135,7 @@ class JobService {
     const normalized = normalizeJobInput({
       ...input, ownerUserId: context.user.id, status: "DRAFT", visibilityScope: "RECRUITMENT_TEAM"
     }, { defaultOwnerUserId: context.user.id });
+    normalized.clientId = await currentClientId(normalized.clientId);
     await this.ensureClientReference(normalized.clientId, true);
 
     const job = await prisma.$transaction(tx => this.insertSharedDraft(tx, normalized, context.user));
@@ -203,6 +205,7 @@ class JobService {
     if (normalized.visibilityScope !== existing.visibilityScope) {
       this.assertCanUseVisibilityScope(context, normalized.visibilityScope);
     }
+    normalized.clientId = await currentClientId(normalized.clientId);
     await this.ensureClientReference(normalized.clientId, shared);
     const assignedRecruiterId = shared ? null : normalized.assignedRecruiterId || existing.assignedRecruiterId || context.user.id;
     if (assignedRecruiterId) this.assertCanAssign(context, assignedRecruiterId);
@@ -279,6 +282,7 @@ class JobService {
       const data: JobRecord = {};
       if (activating && (shared || existing.status === "DRAFT")) {
         const requirement = normalizeJobInput({ ...mergeJobEdits(serializeJob(existing), edits), status: "ACTIVE" });
+        requirement.clientId = await currentClientId(requirement.clientId, tx);
         const client = await tx.client.findUnique({ where: { id: requirement.clientId! }, select: { id: true, notes: true } });
         if (!client || (shared && (client.notes?.includes("preserve a legacy job-to-client reference") || client.notes?.includes("preserve the ATS job-to-client reference")))) {
           throw new AppError("Select an existing client before activating this requirement", 400);

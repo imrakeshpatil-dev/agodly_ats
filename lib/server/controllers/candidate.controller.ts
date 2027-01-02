@@ -1,3 +1,4 @@
+import { normalizeProfileClients } from "../services/client-aliases";
 import { mirrorEnabled } from "../services/drive/personal-vault";
 import { backupUploads, bindOriginal, restoreOriginal } from "../services/drive/cv-backup";
 import { Request, Response } from "express";
@@ -98,6 +99,7 @@ export const createCandidate = async (req: Request, res: Response): Promise<void
   if (!isPipelineStage(requestedStage)) {
     throw new AppError("Invalid candidate pipeline stage", 400);
   }
+  await normalizeProfileClients(body.parsedData);
   if (requestedStage === "Onboarded") {
     await assertDeploymentClient(toOptionalObject(body.parsedData));
   }
@@ -352,6 +354,7 @@ export const updateCandidateProfile = async (req: Request, res: Response): Promi
   if (patch.stage !== undefined && !isPipelineStage(patch.stage)) {
     throw new AppError("Invalid candidate pipeline stage", 400);
   }
+  await normalizeProfileClients(patch.parsedData);
   if (patch.stage === "Onboarded" && patch.stage !== existingCandidate.stage) {
     await assertDeploymentClient(patch.parsedData ?? existingCandidate.parsedData);
   }

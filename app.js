@@ -389,6 +389,7 @@ const ui = {
   intake: null,
   cvFolder: null,
   missingCVs: null,
+  clientAliases: [],
   requirementsLiveStatus: "Connecting…",
   requirementSubmitting: false,
   driveBackup: false,
@@ -1371,6 +1372,11 @@ function onSectionClick(event) {
     const name = prompt("Client name");
     if (!name || !name.trim()) return;
     const cleanName = name.trim();
+    const existing = resolveClientName(cleanName);
+    if (existing) {
+      selectJobClient(existing);
+      return;
+    }
     const created = {
       id: uid("cli"),
       name: cleanName,
@@ -1877,9 +1883,7 @@ function onSectionChange(event) {
   }
 
   if (event.target.matches("[data-action='job-client']")) {
-    ui.jobs.draft.clientId = event.target.value;
-    ui.jobs.draft.saveError = "";
-    if (ui.jobs.createStep === 3) renderSection();
+    selectJobClient(jobClientSelection(event.target.value));
     return;
   }
 
@@ -6419,6 +6423,35 @@ function getJobExtractionReview(draft) {
     signals,
     summary: "Confirm these extracted details before routing the job. You can edit every field below."
   };
+}
+
+// Whole-name aliases are pinned to a visible client ID. A stale alias must
+// never fall through to creating a client or selecting a namesake.
+function resolveClientName(name, selected = null) {
+  const key = value => String(value || "").normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+  const requested = key(name);
+  if (!requested) return null;
+  const aliases = ui.clientAliases.filter(link => key(link?.alias) === requested);
+  if (!aliases.length && selected) return selected;
+  const matches = state.clients.filter(client => aliases.length
+    ? client.id === aliases[0].clientId : key(client.name) === requested);
+  if (!aliases.length && !matches.length) return null;
+  if (aliases.length > 1 || matches.length !== 1) {
+    return { error: "Could not identify a single client. Refresh the client list and try again." };
+  }
+  return matches[0];
+}
+
+function jobClientSelection(value) {
+  const id = String(value || "").trim();
+  const selected = findById(state.clients, id);
+  return resolveClientName(selected?.name || id, selected) || { id };
+}
+
+function selectJobClient(selection) {
+  if (!selection.error) ui.jobs.draft.clientId = selection.id;
+  ui.jobs.draft.saveError = selection.error || "";
+  if (ui.jobs.createStep === 3) renderSection();
 }
 
 function renderJobAssignmentStep(draft, { canCreateClient, canSetOrganizationVisibility }) {
@@ -15605,6 +15638,11 @@ async function onSubmitRecord(event) {
   }
 
   if (entity === "clients") {
+    const existing = resolveClientName(data.name);
+    if (existing) {
+      alert(existing.error || `${existing.name} already exists. Its details have not changed.`);
+      return;
+    }
     const record = {
       id: uid("cli"),
       name: String(data.name || "").trim(),
@@ -15622,6 +15660,11 @@ async function onSubmitRecord(event) {
   }
 
   if (entity === "jobs") {
+    const client = jobClientSelection(data.clientId);
+    if (client.error) {
+      alert(client.error);
+      return;
+    }
     const requiredSkills = splitComma(data.requiredSkills);
     const rawLocations = splitMultiDelimiter(data.location || "");
     const locations = uniqueStringsLocal(rawLocations);
@@ -15629,7 +15672,7 @@ async function onSubmitRecord(event) {
       id: uid("job"),
       title: String(data.title || "").trim(),
       jdText: "",
-      clientId: String(data.clientId || "").trim(),
+      clientId: client.id,
       locations,
       location: locations.join(", "),
       workMode: "Hybrid",
@@ -15920,6 +15963,7 @@ async function onLoginSubmit(event) {
     ui.driveDiscoveryEnabled = false;
     ui.drivePreview = { loading: false, folders: null, error: "" };
     Object.assign(ui.jobs, DEFAULT_JOB_FILTERS);
+    ui.clientAliases = [];
     auth.token = String(payload.token);
     auth.user = normalizeAuthUser(payload.user);
     auth.isChecking = false;
@@ -16004,6 +16048,7 @@ async function logoutCurrentUser() {
   ui.isHydratingFromBackend = false;
   ui.titanIntakeEnabled = false;
   ui.sheetIntakeEnabled = false;
+  ui.clientAliases = [];
   ui.mockSearch = null;
   ui.missingCVs = null; ui.cvFolder = null; ui.repository = null; ui.driveBackup = false; ui.driveCounts = null;
   ui.mockIngestion = null;
@@ -16137,6 +16182,7 @@ async function hydrateStateFromBackend(options = {}) {
 
     ui.titanIntakeEnabled = payload.features?.titanIntake === true;
     ui.sheetIntakeEnabled = payload.features?.sheetIntake === true;
+    ui.clientAliases = Array.isArray(payload.features?.clientAliases) ? payload.features.clientAliases : [];
     if (!ui.sheetIntakeEnabled) ui.jobs.sheetReview = null;
     ui.driveBackup = payload.features?.driveBackup === true;
     ui.driveCounts = payload.features?.driveCounts || null;

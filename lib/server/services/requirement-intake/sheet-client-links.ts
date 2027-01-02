@@ -1,19 +1,11 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../prisma.service";
+import { clientLinks as links, clientLinksKey as key, clientKey as norm, type ClientLink as Link } from "../client-aliases";
 import { sheetStatusKey } from "../job.service";
 
 type Tx = Prisma.TransactionClient;
 type ClientRef = { id: string; name: string };
-type Link = { alias: string; clientId: string; draftIds: string[] };
 type Request = { alias: string; clientName: string; draftIds: string[] };
-const key = "sheet-intake:client-links";
-const norm = (s: string) => s.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
-
-async function links(tx: Tx) {
-  const record = await tx.runtimeState.findUnique({ where: { key } });
-  return (record?.value || []) as Link[];
-}
-
 // The Clients screen uses the ATS directory. Jobs reference the relational client by
 // the same ID. Never create a client or silently choose between two possible matches.
 async function directory(tx: Tx): Promise<ClientRef[]> {
@@ -32,10 +24,14 @@ function resolver(clients: ClientRef[], rules: Link[], visible: ClientRef[]) {
   const existing = new Set(clients.map(c => c.id));
   for (const rule of rules) {
     // Pin to the approved ID. A missing client must not fall back to a namesake.
-    const valid = current.has(rule.clientId) && existing.has(rule.clientId) &&
+    const name = rule.clientName && norm(rule.clientName);
+    const valid = (!name || (byName.get(name) === rule.clientId &&
+      visible.some(c => c.id === rule.clientId && norm(c.name) === name))) &&
+      current.has(rule.clientId) && existing.has(rule.clientId) &&
       !visible.some(c => norm(c.name) === rule.alias && c.id !== rule.clientId) &&
       (!byName.has(rule.alias) || byName.get(rule.alias) === rule.clientId);
     byName.set(rule.alias, valid ? rule.clientId : null);
+    if (name && byName.get(name) !== rule.clientId) byName.set(name, null);
   }
   return (name: string) => byName.get(norm(name)) ?? null;
 }

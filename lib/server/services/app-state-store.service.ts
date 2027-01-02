@@ -1,3 +1,4 @@
+import { guardClientSync } from "./client-aliases";
 import { promises as fs } from "fs";
 import path from "path";
 
@@ -115,6 +116,7 @@ class AppStateStoreService {
 
   async updateState(payload: AppStateStorePayload): Promise<void> {
     await this.ensureLoaded();
+    await guardClientSync(payload, this.state.clients);
 
     if (payload.bulkUpload && typeof payload.bulkUpload === "object" && !Array.isArray(payload.bulkUpload)) {
       this.state.bulkUpload = { ...payload.bulkUpload };
