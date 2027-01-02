@@ -68,28 +68,34 @@ class JobService {
     }, { defaultOwnerUserId: context.user.id });
     await this.ensureClientReference(normalized.clientId, true);
 
-    const job = await prisma.$transaction(async (tx) => {
-      const created = await tx.job.create({
-        data: {
-          ...toPrismaJobData(normalized),
-          referenceNo: createReferenceNumber(),
-          assignedRecruiterId: null,
-          createdByUserId: context.user.id,
-          updatedByUserId: context.user.id,
-          openedAt: null
-        }
-      });
-      await tx.jobAudit.create({
-        data: auditData(created, context.user, "CREATED", null, created.status, null, {
-          title: created.title,
-          referenceNo: created.referenceNo
-        })
-      });
-      return created;
-    });
+    const job = await prisma.$transaction(tx => this.insertSharedDraft(tx, normalized, context.user));
 
     await this.mirrorJobs();
     return serializeJob(job);
+  }
+
+  async createEmailRequirementDraft(tx: Prisma.TransactionClient, input: JobRecord): Promise<Job> {
+    const normalized = normalizeJobInput({ ...input, status: "DRAFT", visibilityScope: "RECRUITMENT_TEAM", ownerUserId: null });
+    return this.insertSharedDraft(tx, normalized, null);
+  }
+
+  private async insertSharedDraft(tx: Prisma.TransactionClient, normalized: ReturnType<typeof normalizeJobInput>, actor: AuthUser | null) {
+    const job = await tx.job.create({
+      data: {
+        ...toPrismaJobData(normalized),
+        referenceNo: createReferenceNumber(),
+        assignedRecruiterId: null,
+        createdByUserId: actor?.id,
+        updatedByUserId: actor?.id,
+        openedAt: null
+      }
+    });
+    await tx.jobAudit.create({
+      data: auditData(job, actor, actor ? "CREATED" : "TITAN_EMAIL_DRAFT", null, "DRAFT", null, {
+        title: job.title, referenceNo: job.referenceNo
+      })
+    });
+    return job;
   }
 
   async update(context: AuthorizationContext, jobId: string, input: JobRecord): Promise<JobRecord> {

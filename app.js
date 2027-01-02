@@ -1471,6 +1471,15 @@ function onSectionClick(event) {
     return;
   }
 
+  if (action === "open-titan-intake-review") {
+    void loadTitanIntakeReview();
+    return;
+  }
+  if (action === "close-titan-intake-review") {
+    ui.jobs.titanReview = null;
+    renderSection();
+    return;
+  }
   if (action === "view-job-audit") {
     void loadJobAudit(actionNode.dataset.jobId || "");
     return;
@@ -4962,6 +4971,7 @@ function renderSharedRequirements() {
   const jobs = [...drafts, ...liveJobs];
   return `<section class="panel shared-requirements">
     <h2 class="panel-title">Shared requirements</h2>
+    ${ui.activeSection === "jobs" && canManageRequirements() && ui.titanIntakeEnabled ? '<button class="tool-btn" type="button" data-action="open-titan-intake-review">Review Titan intake</button>' : ""}
     <p class="panel-subtitle">${liveJobs.length} open · ${drafts.length ? drafts.length + " awaiting approval · " : ""}${ui.requirementsLiveStatus}</p>
     ${jobs.length ? `<ul>${jobs.map(job => {
       const submissions = (state.requirementSubmissions || []).filter(row => row.jobId === job.id);
@@ -5037,6 +5047,14 @@ function startRequirementStream() {
   void readRequirementStream(token, abort.signal);
 }
 
+function clearRequirementHistory() {
+  ui.jobs.auditJobId = "";
+  ui.jobs.auditEntries = [];
+  ui.jobs.auditSources = [];
+  ui.jobs.auditSourceError = "";
+  ui.jobs.titanReview = null;
+}
+
 function canReadSharedRequirements() {
   return canManageRequirements() || normalizeUserRole(getCurrentUser()?.role) === "Recruiter";
 }
@@ -5051,6 +5069,7 @@ async function readRequirementStream(token, signal) {
       if (response.status === 401 || response.status === 403) {
         state.jobs = state.jobs.filter(job => !isSharedRequirement(job));
         state.requirementSubmissions = [];
+        clearRequirementHistory();
         ui.requirementsLiveStatus = "Access unavailable";
         renderSection();
         return;
@@ -5072,6 +5091,7 @@ async function readRequirementStream(token, signal) {
             if (event.startsWith("event: access")) {
               state.jobs = state.jobs.filter(job => !isSharedRequirement(job));
               state.requirementSubmissions = [];
+              clearRequirementHistory();
               ui.requirementsLiveStatus = "Access unavailable";
               renderSection();
               return;
@@ -5270,6 +5290,7 @@ function renderJobsListSection() {
       }
     </section>
     ${renderJobAiShortlistPanel()}
+    ${renderTitanIntakeReview()}
     ${renderJobAuditPanel()}
   `;
 }
@@ -5775,6 +5796,43 @@ async function runJobAiShortlist(jobId) {
   }
 }
 
+function renderTitanIntakeReview() {
+  const review = ui.jobs.titanReview;
+  if (!review || !canManageRequirements()) return "";
+  return `<section class="panel" id="titanIntakeReview">
+    <div class="section-heading-row"><h2 class="panel-title">Titan messages to review</h2>
+      <button class="tool-btn" type="button" data-action="close-titan-intake-review">Close</button>
+    </div>
+    ${review.loading ? '<p role="status">Loading messages…</p>' :
+      review.error ? `<p role="alert">${escapeHtml(review.error)}</p>` :
+      review.messages.length ? `<p class="panel-subtitle">Showing ${review.messages.length} of ${review.total}. Open the source in Titan to resolve the issue.</p>
+        <ul class="job-audit-list">${review.messages.map(source => `<li><div>
+          <strong>${escapeHtml(source.subject || "(No subject)")}</strong>
+          <p>${escapeHtml(source.reason)} · ${escapeHtml(source.sender)} · ${escapeHtml(formatDate(source.receivedAt))}</p>
+          <p>${escapeHtml(source.mailbox)} / ${escapeHtml(source.folder)}${source.messageId ? " · " + escapeHtml(source.messageId) : ""}</p>
+        </div></li>`).join("")}</ul>` : '<p class="panel-subtitle">No Titan messages require manual review.</p>'}
+  </section>`;
+}
+
+async function loadTitanIntakeReview() {
+  const review = { loading: true, error: "", messages: [], total: 0 };
+  ui.jobs.titanReview = review;
+  renderSection();
+  try {
+    const result = await jobsApiRequest("/api/jobs/intake-review");
+    review.messages = result.messages || [];
+    review.total = result.total || 0;
+  } catch (error) {
+    review.error = error.message;
+  } finally {
+    review.loading = false;
+    if (ui.activeSection === "jobs" && ui.jobs.titanReview === review) {
+      renderSection();
+      document.getElementById("titanIntakeReview")?.scrollIntoView({ block: "nearest" });
+    }
+  }
+}
+
 function renderJobAuditPanel() {
   if (!ui.jobs.auditJobId) return "";
   const job = findById(state.jobs, ui.jobs.auditJobId);
@@ -5786,6 +5844,13 @@ function renderJobAuditPanel() {
       </div>
       ${ui.jobs.auditLoading ? `<p class="panel-subtitle">Loading history…</p>` : ""}
       ${!ui.jobs.auditLoading && !ui.jobs.auditEntries.length ? `<p class="panel-subtitle">No audit entries recorded yet.</p>` : ""}
+      ${ui.jobs.auditSourceError ? `<p class="panel-subtitle">${escapeHtml(ui.jobs.auditSourceError)}</p>` : ""}
+      ${canManageRequirements() && ui.jobs.auditSources?.length ? `<h3 class="jobs-block-title">Titan email sources</h3>
+        <ul class="job-audit-list">${ui.jobs.auditSources.map(source => `<li><div>
+          <strong>${escapeHtml(source.subject || "(No subject)")}</strong>
+          <p>${escapeHtml(source.sender)} · ${escapeHtml(formatDate(source.receivedAt))} · ${source.status === "DUPLICATE" ? "Duplicate linked" : "Draft source"}</p>
+          <p>${escapeHtml(source.mailbox)} / ${escapeHtml(source.folder)}${source.messageId ? " · " + escapeHtml(source.messageId) : ""}</p>
+        </div></li>`).join("")}</ul>` : ""}
       <ol class="job-audit-list">
         ${ui.jobs.auditEntries.map((entry) => `
           <li><span class="job-audit-dot"></span><div>
@@ -13490,17 +13555,32 @@ async function createCandidatePoolFromInsight(key) {
 async function loadJobAudit(jobId) {
   ui.jobs.auditJobId = jobId;
   ui.jobs.auditEntries = [];
+  ui.jobs.auditSources = [];
+  ui.jobs.auditSourceError = "";
   ui.jobs.auditLoading = true;
   renderSection();
   try {
     const payload = await jobsApiRequest(API_ROUTES.job(jobId));
+    if (ui.jobs.auditJobId !== jobId) return;
     ui.jobs.auditEntries = Array.isArray(payload?.data?.audit) ? payload.data.audit : [];
+    if (canManageRequirements() && ui.jobs.auditEntries.some(entry => entry.action === "TITAN_EMAIL_DRAFT")) {
+      try {
+        const intake = await jobsApiRequest(`/api/jobs/${encodeURIComponent(jobId)}/intake-source`);
+        if (ui.jobs.auditJobId === jobId) ui.jobs.auditSources = Array.isArray(intake.sources) ? intake.sources : [];
+      } catch {
+        if (ui.jobs.auditJobId === jobId) ui.jobs.auditSourceError = "Titan source information could not be loaded.";
+      }
+    }
   } catch (error) {
-    alert(error instanceof Error ? error.message : "Unable to load job history.");
-    ui.jobs.auditJobId = "";
+    if (ui.jobs.auditJobId === jobId) {
+      alert(error instanceof Error ? error.message : "Unable to load job history.");
+      ui.jobs.auditJobId = "";
+    }
   } finally {
-    ui.jobs.auditLoading = false;
-    renderSection();
+    if (!ui.jobs.auditJobId || ui.jobs.auditJobId === jobId) {
+      ui.jobs.auditLoading = false;
+      renderSection();
+    }
   }
 }
 
@@ -15451,6 +15531,8 @@ async function logoutCurrentUser() {
   requirementSnapshotVersion++;
   const token = auth.token;
   ui.agents = null;
+  clearRequirementHistory();
+  ui.titanIntakeEnabled = false;
   ui.mockSearch = null;
   ui.missingCVs = null; ui.cvFolder = null; ui.repository = null; ui.driveBackup = false; ui.driveCounts = null;
   ui.mockIngestion = null;
@@ -15580,6 +15662,7 @@ async function hydrateStateFromBackend(options = {}) {
       throw new Error(payload?.error?.message || `Bootstrap failed with HTTP ${response.status}`);
     }
 
+    ui.titanIntakeEnabled = payload.features?.titanIntake === true;
     ui.driveBackup = payload.features?.driveBackup === true;
     ui.driveCounts = payload.features?.driveCounts || null;
     ui.mockSearch = payload.features?.mockMatching === true ? (ui.mockSearch || newMockSearch()) : null;

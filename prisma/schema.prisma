@@ -97,12 +97,35 @@ model Job {
   updatedAt              DateTime  @updatedAt
   client                 Client?   @relation(fields: [clientId], references: [id])
   requirementSubmissions RequirementSubmission[]
+  emailSources            RequirementEmailSource[]
 
   @@index([status, createdAt])
   @@index([clientId])
   @@index([assignedRecruiterId])
   @@index([visibilityScope])
   @@index([archivedAt])
+}
+
+model RequirementEmailSource {
+  key                String   @id
+  jobId              String?
+  fingerprint        String?  @unique
+  clientReferenceKey String?  @unique
+  status             String
+  reason             String?
+  sender             String
+  subject            String
+  messageId          String?
+  mailbox            String
+  folder             String
+  uidValidity        String
+  uid                String
+  receivedAt         DateTime
+  createdAt          DateTime @default(now())
+  job                Job?     @relation(fields: [jobId], references: [id], onDelete: SetNull)
+
+  @@index([jobId])
+  @@index([status, createdAt])
 }
 
 model RequirementSubmission {

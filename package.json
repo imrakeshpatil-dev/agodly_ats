@@ -26,7 +26,8 @@
     "prisma:migrate:deploy": "npm run db:ensure && prisma migrate deploy",
     "prisma:studio": "prisma studio",
     "deploy:check": "npm run prisma:generate && npm run typecheck && npm run prisma:validate && npm run build",
-    "release:check": "npm run prisma:generate && npm run lint && npm run typecheck && npm test && npm run prisma:validate && npm run build"
+    "release:check": "npm run prisma:generate && npm run lint && npm run typecheck && npm test && npm run prisma:validate && npm run build",
+    "intake:titan": "tsx scripts/poll-titan-requirements.ts"
   },
   "dependencies": {
     "@prisma/adapter-better-sqlite3": "7.10.1",
@@ -35,7 +36,9 @@
     "csv-parse": "7.0.3",
     "dotenv": "^16.4.5",
     "google-auth-library": "^10.9.1",
+    "imapflow": "2.16.0",
     "jszip": "^3.10.1",
+    "mailparser": "3.15.17",
     "mammoth": "1.13.1",
     "next": "16.5.3",
     "pdf-parse": "^1.1.1",

@@ -25,6 +25,7 @@ export const getBootstrapState = async (req: Request, res: Response): Promise<vo
   res.status(200).json({
     success: true,
     features: {
+      titanIntake: process.env.TITAN_REQUIREMENT_INTAKE_ENABLED === "true",
       driveBackup: mirrorEnabled() && authUser.id !== "usr-admin" && authUser.role !== "Viewer",
       driveCounts: mirrorEnabled() && ["CEO","Managing Director"].includes(authUser.role) ? await backupSummary() : undefined,
       mockMatching: mockIngestionEnabled() && authUser.id !== "usr-admin" &&
