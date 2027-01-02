@@ -5010,12 +5010,15 @@ function renderRequirementSheet() {
       ${rows.map(item => {
         const alerts = [attention(item) ? item.issue : "", item.needsClient ? "Select an ATS client" : "", item.jobStatus === "DRAFT" && !item.hasNotes ? "JD / notes empty in sheet" : ""].filter(Boolean);
         const job = item.jobId && findById(state.jobs, item.jobId);
+        const clientLabel = item.atsClient && item.atsClient !== item.client
+          ? (item.client || "No sheet client") + " → " + item.atsClient
+          : item.client || "No client";
         const link = item.row ? url + "&range=B" + item.row + ":R" + item.row : url;
         return `<article class="sheet-row">
           <div>
             <a href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.id)} ↗</a>
             <strong>${escapeHtml(item.title || "Untitled role")}</strong>
-            <p class="panel-subtitle">${escapeHtml(item.client || "No client")} · Sheet ${escapeHtml(item.row ? item.status || "unknown" : "row missing")} · ATS ${escapeHtml(item.jobStatus ? displayJobStatus(item.jobStatus) : "unlinked")}</p>
+            <p class="panel-subtitle">${escapeHtml(clientLabel)} · Sheet ${escapeHtml(item.row ? item.status || "unknown" : "row missing")} · ATS ${escapeHtml(item.jobStatus ? displayJobStatus(item.jobStatus) : "unlinked")}</p>
             ${alerts.length ? `<p class="sheet-alert">${escapeHtml(alerts.join(" · "))}</p>` : ""}
             ${item.changes.map(c => `<div class="sheet-diff"><b>${escapeHtml(c.field)}</b><span>${escapeHtml(c.before || "Blank")}</span><span>→ ${escapeHtml(c.after || "Blank")}</span></div>`).join("")}
           </div>

@@ -17,3 +17,9 @@ Use the existing private ATS Drive grant and enable the Google Sheets API for th
 Deployment verifies the backup first, applies the additive source-table migration, tests Google access and starts the poller. The verify-sheet-intake workflow checks the persisted result without starting a poll. The Jobs screen shows the last successful check and row details.
 
 To pause, set ATS_REQUIREMENTS_SHEET_ENABLED=false in the protected server environment and restart the ATS process. Deployments respect this explicit pause. Re-enable it only after checking access. An application rollback can use the prior commit and protected configuration with the additive table left in place. Imported drafts remain in the shared queue. Review them before any rollback to an older version that lacks the sheet checks. Avoid restoring the entire database over subsequent recruiting activity.
+
+## Approved client aliases
+
+The intake panel shows the sheet label and the linked ATS client together. A whole-label alias ignores case and surrounding whitespace. It points to one existing client ID. Future imports use that ID for both draft assignment and duplicate checks. If that ID disappears, a new client with the same name cannot inherit the link. No import creates a client or changes a previously assigned job.
+
+For an approved mapping, supply the alias, existing client name and selected source Req IDs in the protected deployment secret `ATS_SHEET_CLIENT_LINK_ONCE` as base64-encoded JSON with keys `alias`, `clientName` and `draftIds`. Keep the value out of source control and remove the secret after verification. The deployment step checks the directory, matching IDs, latest successful poll and draft status, then saves the alias and records each client change in a single transaction. Any conflicting assignment stops the whole operation. Repeating the same request never reapplies edits. The stored alias remains active after the temporary secret is removed.

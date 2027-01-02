@@ -56,6 +56,9 @@ async function verify() {
           (j.status === "DRAFT" && (j.approvedAt || j.assignedRecruiterId || j.ownerUserId)) ||
           (j.status === "ACTIVE" && (!j.approvedAt || !j.approvedByUserId)))) throw Error("Check job access");
       if (sources.some(s => !s.issue && !s.jobId && ["open","active"].includes(String((s.latest as string[])[10]).toLowerCase()))) throw Error("Untracked open row");
+      const { verifySheetClientLinks } = await import("../lib/server/services/requirement-intake/sheet-client-links");
+      const links = await verifySheetClientLinks();
+      if (links.links) console.log(links.matched === links.expected ? "SHEET_CLIENT_LINKS_VERIFIED" : "SHEET_CLIENT_LINKS_CHANGED");
       console.log("SHEET_POLL_VERIFIED", summary.checkedAt);
       console.log("SHEET_MANAGEMENT_GATE_VERIFIED");
       if (summary.invalid?.length || sources.some(s => s.issue && s.issue !== "Inactive in sheet")) console.log("SHEET_REVIEW_NEEDED");
@@ -72,8 +75,32 @@ async function verify() {
   throw Error("No fresh sync");
 }
 
-const run = process.argv[2] === "--configure" ? configure : verify;
-run().catch(() => {
+// The protected request is supplied to this step alone, after backup and a fresh poll.
+// It is never stored in .env, the repository, public logs, or the server process.
+async function linkClients() {
+  const input = process.env.ATS_SHEET_CLIENT_LINK_ONCE;
+  delete process.env.ATS_SHEET_CLIENT_LINK_ONCE;
+  if (!input) return;
+  if (!sheetsEnabled()) throw Error("Disabled");
+  workbookId();
+  const { installSheetClientLink, verifySheetClientLinks } = await import("../lib/server/services/requirement-intake/sheet-client-links");
+  const { prisma } = await import("../lib/server/services/prisma.service");
+  const request = JSON.parse(Buffer.from(input, "base64").toString("utf8"));
+  const before = await prisma.client.count();
+  const result = await installSheetClientLink(request);
+  const check = await verifySheetClientLinks();
+  if (check.matched !== check.expected || !check.links || await prisma.client.count() !== before) throw Error("CHECK_RESULT");
+  console.log("SHEET_CLIENT_EXISTING_RECORD_VERIFIED");
+  console.log("SHEET_CLIENT_DRAFTS_VERIFIED", result.updated);
+  console.log("SHEET_CLIENT_COUNT_UNCHANGED");
+}
+
+const run = process.argv[2] === "--configure" ? configure : process.argv[2] === "--link-clients" ? linkClients : verify;
+run().catch((error: unknown) => {
+  if (error instanceof Error && ["INVALID_LINK","CHECK_EXISTING_CLIENT","ALIAS_CONFLICT","LINK_CONFLICT","SYNC_REQUIRED",
+      "MISSING_SOURCE","CHECK_DRAFTS","DRAFT_CHANGED","CLIENT_COUNT_CHANGED","CHECK_RESULT"].includes(error.message)) {
+    console.error("SHEET_CLIENT_LINK", error.message);
+  }
   console.error("Google Sheets verification failed. Check the protected configuration, Requirements tab and last sync in Jobs.");
   process.exitCode = 1;
 });

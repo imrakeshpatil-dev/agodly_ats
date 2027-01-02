@@ -1,3 +1,4 @@
+import { sheetClientResolver } from "./sheet-client-links";
 import type { Prisma } from "@prisma/client";
 import { AppError } from "../../middleware/error.middleware";
 import { jobService, sheetStatusKey as statusKey } from "../job.service";
@@ -14,7 +15,6 @@ const removed = "Missing from sheet";
 const duplicate = "Duplicate Req ID";
 const deleted = "ATS job removed";
 const inactive = "Inactive in sheet";
-const identity = (row: string[]) => normalize(row[1]) + "\n" + normalize(row[2]);
 const changes = (base: string[], row: string[]) => columns.flatMap((field,i) =>
   base[i] !== row[i] ? [{ field, before: base[i], after: row[i] }] : []);
 
@@ -74,7 +74,11 @@ export async function reconcileSheet(rows: string[][], started = Date.now()) {
     if (previous.started && previous.started > started) throw Error("Superseded import");
     const existing = await tx.requirementSheetSource.findMany();
     const linked = new Map(existing.map(item => [item.reqId, item]));
-    const clients = await tx.client.findMany({ select: { id: true, name: true } });
+    const resolveClient = await sheetClientResolver(tx);
+    const identity = (row: string[]) => {
+      const id = resolveClient(row[1]);
+      return JSON.stringify([id, id ? null : normalize(row[1]), normalize(row[2])]);
+    };
     const jobs = await tx.job.findMany({ select: { title: true, clientId: true, referenceNo: true } });
     const seen = new Set(existing.filter(s => s.jobId).map(s => identity(s.original as string[])));
     const summary = { started, checkedAt: new Date().toISOString(), invalid, open: 0, inactive: 0, created: 0, review: invalid.length, linked: 0, failed: false };
@@ -94,8 +98,7 @@ export async function reconcileSheet(rows: string[][], started = Date.now()) {
         issue = deleted;
       } else if (!open) issue = inactive;
       else {
-        const matches = clients.filter(c => normalize(c.name) === normalize(row[1]));
-        const clientId = matches.length === 1 ? matches[0].id : null;
+        const clientId = resolveClient(row[1]);
         const possible = jobs.some(j => normalize(j.referenceNo || "") === normalize(reqId) ||
           (normalize(j.title) === normalize(row[2]) && (!clientId || !j.clientId || j.clientId === clientId)));
         if (possible || seen.has(identity(row))) issue = "Possible existing job";
@@ -153,7 +156,7 @@ export async function syncSheet() {
 export async function sheetReport() {
   const status = await prisma.runtimeState.findUnique({ where: { key: statusKey } });
   const sources = await prisma.requirementSheetSource.findMany({ orderBy: { reqId: "asc" }, include: {
-    job: { select: { status: true, clientId: true, title: true, updatedAt: true } }
+    job: { select: { status: true, clientId: true, client: { select: { name: true } }, updatedAt: true } }
   } });
   // Reviews can be acknowledged between polls. Count the outstanding issues
   // from the same rows returned to management, plus rows without a valid ID.
@@ -163,7 +166,7 @@ export async function sheetReport() {
   return { summary: last ? { ...last, review } : null, url: tabLink(), items: sources.map(s => {
     const row = s.latest as string[];
     return { id:s.reqId, client:row[1], title:row[2], status:row[10], issue:s.issue, row:s.rowNumber,
-      jobId:s.jobId, jobStatus:s.job?.status, needsClient:!!s.job && !s.job.clientId, hasNotes:!!row[16],
+      jobId:s.jobId, jobStatus:s.job?.status, atsClient:s.job?.client?.name, needsClient:!!s.job && !s.job.clientId, hasNotes:!!row[16],
       revision:s.updatedAt.toISOString(), jobRevision:s.job?.updatedAt.toISOString(),
       changes:s.job && s.issue === revised ? changes(s.original as string[],row) : [] };
   }) };

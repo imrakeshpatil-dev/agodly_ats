@@ -201,6 +201,25 @@ jobs:
             node_modules/.bin/tsx scripts/requirements-sheet.ts --after-restart "$sheet_start"
             echo "Deploy OK: $(git rev-parse HEAD)"
 
+      - name: Apply an approved one-time client mapping to existing drafts
+        env:
+          ATS_SHEET_CLIENT_LINK_ONCE: ${{ secrets.ATS_SHEET_CLIENT_LINK_ONCE }}
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: ATS_SHEET_CLIENT_LINK_ONCE
+          script_stop: true
+          script: |
+            set -e
+            if [ -n "${ATS_SHEET_CLIENT_LINK_ONCE:-}" ]; then
+              export NVM_DIR="$HOME/.nvm"
+              . "$NVM_DIR/nvm.sh"
+              cd ~/htdocs/admin.agodly.com
+              node_modules/.bin/tsx scripts/requirements-sheet.ts --link-clients
+            fi
+
   rollback-check:
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-check'
     runs-on: ubuntu-latest
